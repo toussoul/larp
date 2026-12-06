@@ -102,6 +102,14 @@ larp_load_config() {
   export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
 }
 
+# Whether the prefix at $1 (umu's: its pfx/ holds system.reg) reports
+# Windows 11 (a build number of 22000 or more).
+larp_prefix_is_win11() {
+  awk '/^\[/ { s = /^\[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\]/ }
+       s && /^"CurrentBuildNumber"="/ { split($0, v, "\""); if (v[4] + 0 >= 22000) f = 1 }
+       END { exit !f }' "$1/pfx/system.reg" 2>/dev/null
+}
+
 # Whether the Proton at $1 can run FSR 4 in place of FSR 3.1.
 larp_proton_has_fsr4() {
   [[ -f "$1/proton" ]] &&

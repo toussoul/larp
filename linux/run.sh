@@ -243,6 +243,13 @@ case "$GPU_VENDOR" in
     if [[ -n "${LARP_FSR_PATH:-}" ]]; then
       export LARP_UPSCALER="${LARP_UPSCALER:-fsr}"
       export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
+      # FSR's ML frame generation (4.0) where this Proton offers it, as DLSS
+      # frame generation is on by default where nvngx_dlssg.dll is. Without
+      # it only FSR 3.1's would run: left off.
+      if larp_proton_has_fsr4 "$PROTON_DIR"; then
+        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
+        export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-fsr}"
+      fi
     fi
     ;;
 esac
