@@ -4,7 +4,7 @@
 //! * SHAPE context arrays allocated from it;
 //! * the audio coprocessor's command and message queues, where every
 //!   command completes at once and is acknowledged as the hardware would;
-//! * the XMA decoder: enabled XMA contexts are decoded on threads of ours
+//! * the XMA decoder: enabled XMA contexts are decoded on a thread of ours
 //!   into their output rings, like the hardware does.
 //!
 //! SHAPE's other units (rate conversion, EQ, filters, mixing through
@@ -680,22 +680,11 @@ impl Xma {
         wake_decoder();
     }
 
-    /// Fills every enabled context's output as far as it has room, in one
-    /// pass on the caller's thread: the tests' (the decoding threads take
-    /// their shares, [`Xma::pump_share`]).
-    #[cfg(test)]
+    /// Fills every enabled context's output as far as it has room.
     fn pump(&self) {
-        self.pump_share(0, 1);
-    }
-
-    /// Fills the contexts whose index is `share` modulo `shares`: each
-    /// decoding thread takes its own ([`decoder_threads`]), so one busy
-    /// voice does not hold up the others' first samples.
-    fn pump_share(&self, share: usize, shares: usize) {
         let start = Instant::now();
         let mut active = 0;
-        for index in (share..self.voices.len()).step_by(shares.max(1)) {
-            let index = index as u32;
+        for index in 0..self.voices.len() as u32 {
             if let (Some(context), Some(voice)) =
                 (self.context(index), &mut *lock(&self.voices[index as usize]))
             {
@@ -705,7 +694,7 @@ impl Xma {
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
-            tracing::debug!(share, active, ms = took.as_millis(), "slow XMA decoding pass");
+            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
     }
 }
@@ -932,8 +921,8 @@ fn voice_log(xma: &Xma) {
     }
 }
 
-/// Starts the decoding threads on the first enabled voice, and has them fill
-/// rings now: a voice just enabled or read from. The threads run at
+/// Starts the decoding thread on the first enabled voice, and has it fill
+/// rings now: a voice just enabled or read from. The thread runs at
 /// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
 /// helper and submission threads run above normal too
 /// (`LARP_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
@@ -942,56 +931,34 @@ fn voice_log(xma: &Xma) {
 /// helpers' level it takes its turn again; a user of many cores who
 /// rather keeps the decoder out of the way of everything sets 0.
 fn wake_decoder() {
-    static DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
-    let decoders = DECODERS.get_or_init(|| {
-        let priority = std::env::var("LARP_XMA_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
-        let shares = decoder_threads();
-        tracing::info!(priority, threads = shares, "XMA decoder: threads (LARP_XMA_PRIORITY, LARP_XMA_THREADS)");
-        (0..shares)
-            .filter_map(|share| {
-                std::thread::Builder::new()
-                    .name(format!("larp XMA decoder {share}"))
-                    .spawn(move || {
-                        #[cfg(windows)]
-                        if priority != 0 {
-                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                            // SAFETY: this thread's own priority.
-                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                        }
-                        loop {
-                            #[cfg(feature = "diagnostics")]
-                            if share == 0 {
-                                voice_log(&xma());
-                            }
-                            xma().pump_share(share, shares);
-                            // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                            std::thread::park_timeout(std::time::Duration::from_millis(2));
-                        }
-                    })
-                    .ok()
-                    .map(|h| h.thread().clone())
-            })
-            .collect()
-    });
-    for decoder in decoders {
-        decoder.unpark();
-    }
-}
-
-/// Decoding threads: `LARP_XMA_THREADS` (1 to 16), 4 by default. With one,
-/// a pass over every busy context took up to 28 ms in a crowded scene (as
-/// measured on the VIctory-xmem fork's decoder, the same one), and a context
-/// just enabled waited that long for its first samples: heard as crackling
-/// when radio, engine and speech play at once.
-fn decoder_threads() -> usize {
-    std::env::var("LARP_XMA_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| (1..=16).contains(n))
-        .unwrap_or(4)
+    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
+    DECODER
+        .get_or_init(|| {
+            let priority = std::env::var("LARP_XMA_PRIORITY")
+                .ok()
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .map_or(1, |p| p.clamp(-2, 2));
+            tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
+            std::thread::Builder::new()
+                .name("larp XMA decoder".into())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    if priority != 0 {
+                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    }
+                    loop {
+                        #[cfg(feature = "diagnostics")]
+                        voice_log(&xma());
+                        xma().pump();
+                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                    }
+                })
+                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+        })
+        .unpark();
 }
 
 /// Runs an XMA command; false for one this does not know.
