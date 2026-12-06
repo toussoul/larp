@@ -45,7 +45,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, Once, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -256,6 +256,12 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// `LARP_UMA_SINGLE_COPY=1`: opt-in single-copy shadow buffers on UMA hosts.
+fn uma_single_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_UMA_SINGLE_COPY").is_some_and(|v| v == "1"))
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
@@ -266,6 +272,11 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let host = host()?;
+    if uma_single_copy() && host.is_uma() {
+        static SAID: Once = Once::new();
+        SAID.call_once(|| tracing::info!("host copy: single-copy UMA mode active (LARP_UMA_SINGLE_COPY=1)"));
+        return None;
+    }
     if !host.card_ready() {
         return None;
     }
@@ -1507,6 +1518,92 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+}
+
+/// Of windows outside buffers, each given as its copy (the `Arc`'s
+/// address), its bytes, the holders of the `Arc` and the references on its
+/// host buffer, each copy once: how many there are and their bytes; those
+/// something holds beside their table (a list not yet reset, a pass over
+/// the heap, a numbering of `crate::memory`) and their bytes; those a view
+/// slot shows (a slot keeps the buffer it views) and their bytes. The last
+/// two are what [`let_go_idle`] leaves however long nothing asked for them.
+fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64; 6] {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = [0u64; 6];
+    for (copy, bytes, holders, references) in windows {
+        if !seen.insert(copy) {
+            continue;
+        }
+        out[0] += 1;
+        out[1] += bytes;
+        if holders > 1 {
+            out[2] += 1;
+            out[3] += bytes;
+        }
+        if references > 1 {
+            out[4] += 1;
+            out[5] += bytes;
+        }
+    }
+    out
+}
+
+/// Every build's memory line, once a minute and at the first report: the
+/// process's memory beside what of the layer's grows with the time played
+/// and what keeps it (a run whose memory grows for hours says here which of
+/// these grew with it).
+pub(crate) fn memory_line() {
+    const EVERY_MS: u64 = 60_000;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let windows = {
+        let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        windows_held(loose.values().map(|s| {
+            (Arc::as_ptr(s) as usize, s.len, Arc::strong_count(s), crate::host::references(&s.buffer))
+        }))
+    };
+    let kept: u64 = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|v| v.capacity() as u64).sum();
+    let numbered = crate::memory::held();
+    let (started, finished) = crate::host::submissions();
+    let waiting = crate::host::retired_waiting();
+    tracing::info!(
+        "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
+         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
+        crate::host::private_resident() >> 20,
+        LIVE[0].load(Ordering::Relaxed),
+        LIVE[1].load(Ordering::Relaxed) >> 20,
+        crate::resource::placed_textures(),
+        kept >> 20,
+        started.saturating_sub(finished),
+        waiting,
+    );
+    tracing::info!(
+        "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
+         held beside their table, {} of them {} MB shown by a view slot, {} let go so far {} MB",
+        windows[0],
+        windows[1] >> 20,
+        MAPPED[0].load(Ordering::Relaxed) >> 20,
+        windows[2],
+        windows[3] >> 20,
+        windows[4],
+        windows[5] >> 20,
+        LET_GO[0].load(Ordering::Relaxed),
+        LET_GO[1].load(Ordering::Relaxed) >> 20,
+    );
+    tracing::info!(
+        "  copies numbered for shaders that read title memory by address {} alive {} MB, {} of them {} MB named by \
+         none lately, {} held by nothing else let go so far {} MB",
+        numbered[0],
+        numbered[1] >> 20,
+        numbered[2],
+        numbered[3] >> 20,
+        numbered[4],
+        numbered[5] >> 20,
+    );
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -4677,4 +4774,44 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The memory line's count of windows: each copy once, and apart those
+    /// the sweep cannot let go, by what keeps them.
+    #[test]
+    fn windows_are_counted_once_and_by_what_keeps_them() {
+        const MIB: u64 = 1 << 20;
+        // Copy, bytes, holders of the `Arc`, references on the host buffer.
+        let windows = [
+            // Held by the table alone, shown by no slot: the sweep's to take.
+            (0x1000, 4 * MIB, 1, 1),
+            // A list, a pass or a numbering holds it too.
+            (0x2000, 4 * MIB, 2, 1),
+            // A view slot shows its buffer.
+            (0x3000, 8 * MIB, 1, 2),
+            // Both.
+            (0x4000, 4 * MIB, 3, 5),
+            // The first again, under another key.
+            (0x1000, 4 * MIB, 1, 1),
+        ];
+        assert_eq!(windows_held(windows.into_iter()), [4, 20 * MIB, 2, 8 * MIB, 2, 12 * MIB]);
+        assert_eq!(windows_held(std::iter::empty()), [0; 6]);
+    }
+
+    /// A window's place and size follow from the ask alone, so the same
+    /// memory asked for again finds the same window and the table gains no
+    /// entry: it grows only with the memory the title's asks reach.
+    #[test]
+    fn asks_in_one_window_share_its_key() {
+        let first = window_of(0x4000_1000, 0x4000_1001, WINDOW);
+        assert_eq!(first, (0x4000_0000, WINDOW));
+        assert_eq!(window_of(0x403f_ff00, 0x4040_0000, WINDOW), first);
+        // An ask that crosses the window's end takes the next one too,
+        // under a key of its own.
+        assert_eq!(window_of(0x403f_ff00, 0x4040_0001, WINDOW), (0x4000_0000, 2 * WINDOW));
+    }
 }
