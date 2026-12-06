@@ -4,7 +4,12 @@ A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
 compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies.
 
-> **Branch `linux-amd-only`:** every NVIDIA-specific path (DLSS, DLSS frame generation, Streamline, Reflex, NVAPI, Aftermath, NVIDIA Image Scaling, the shader heap tool, MFG Unlocker) is removed. Upscaling and frame generation are AMD FSR, MVFG or DittoSR. The Windows guides below still describe the upstream build.
+> **This is a personal fork ([`toussoul/larp`](https://github.com/toussoul/larp)) of
+> [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp), tuned for
+> Linux with an AMD card (Proton + RADV).** What it changes is listed under
+> [Changes in this fork](#changes-in-this-fork-toussoullarp). The rest of this
+> page, and the Windows guides it links, come from upstream and describe the
+> upstream build.
 
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the game's
@@ -26,6 +31,64 @@ developer or publisher.
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC GTA keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+
+---
+
+## Changes in this fork (toussoul/larp)
+
+Developed and tested on one machine: Manjaro, Ryzen 9 3900X, Radeon RX 9070 XT
+(RADV), GE-Proton 11-16, a 4K 60 Hz screen. Based on upstream `v1.1.8-linux`.
+
+| Branch | What it is |
+|---|---|
+| [`linux-amd-play`](https://github.com/toussoul/larp/tree/linux-amd-play) (default) | The build to play: upstream plus the changes below. |
+| `linux-amd-only` | The same with every NVIDIA path removed (see below). Harder to merge with upstream, no faster. |
+| `linux-amd-perf` | The part offered upstream (pull request #461). |
+
+### Linux launcher (`linux/`)
+
+- **FSR 4 out of the box on AMD.** `setup.sh` fetches AMD's signed FidelityFX
+  DLLs and sets a Windows 11 prefix; `run.sh` turns on FSR upscaling
+  (balanced) and `PROTON_FSR4_UPGRADE`.
+- **A Proton that can run FSR 4 is picked by itself** (the newest GE-Proton or
+  proton-cachyos found, by name) when `PROTONPATH` is unset; an old GE-Proton
+  (11-3) crashes RADV once host ray tracing starts.
+- **FSR's ML frame generation (2x) by default**, written once to
+  `settings.ini` so the `F10` menu can still change it or turn it off.
+- **The glass prepass is kept on RADV** (`LARP_AMD_GLASS_PREPASS=1`): upstream
+  leaves it out for AMD's Windows shader compiler, which RADV is not.
+- **Tests for the Proton selection:** `bash linux/tests/proton-selection.sh`.
+
+### Sound
+
+- **XMA decoding stays on one thread.** Decoding on four threads was tried and
+  reverted: it sounded worse.
+- **The XMA overlap carry is kept on the host side** (upstream PR #722), and
+  the crackle after long sessions is fixed (PR #763).
+
+### Picture and frame rate
+
+- **Shader fixes** taken from upstream pull requests: 16-bit interpolation
+  (#600), `v_fmac`/`v_mac` (#757), tiled cascade shadow flags (#710), the
+  cascade tile list bound as `R32_UINT` (#730).
+- **Ended views and idle shadows are released off the submitting thread**, the
+  one part kept of PR #887. The rest of that pull request (five-tier
+  allocator pools, committed heaps) cost about 4 fps on RADV and is left out.
+
+### `linux-amd-only`: no NVIDIA code
+
+Removed: DLSS upscaling and DLSS frame generation (NGX), the Streamline
+backend, Reflex, NVAPI, Aftermath, NVIDIA Image Scaling sharpening, the shader
+heap tool (`nv-profile`) with its advisor check and menu row, MFG Unlocker,
+and the NVIDIA branch of the Linux scripts. Kept: FSR upscaling and frame
+generation, MVFG and DittoSR. Existing `settings.ini` files stay valid.
+
+### Tried and left out
+
+- Upstream after `v1.1.8-linux` (to `1ab080b`): worse sound and fewer fps here.
+- [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd): its fixes
+  are for AMD's Windows driver; its shared DirectStorage handle (#134) is
+  slower under Wine.
 
 ---
 
@@ -86,7 +149,7 @@ Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver ver
 
 ---
 
-## What's Added in This Fork
+## What's Added Upstream (gamingwithhomie/larp)
 
 Features ported from **Darner** (`GPL-3.0-or-later`) and community patches into `larp.exe`:
 
