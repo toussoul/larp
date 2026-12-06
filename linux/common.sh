@@ -106,16 +106,22 @@ larp_load_config() {
 # same file) the value $2 where it still says "default", in every title's
 # settings.ini under the data folder. Unlike LARP_* in the environment, which
 # wins over the file and so fixes the option in the menu, a value there can be
-# changed in game. Returns 1 when there is no settings file yet (before the
-# first start): the caller then uses the environment for this run.
+# changed in game. Written once per file and option: "default" chosen later
+# in the menu (for frame generation: off) is kept. The files' options given
+# so far are listed in linux-defaults beside them. Returns 1 when there is no
+# settings file yet (before the first start): the caller then uses the
+# environment for this run.
 larp_settings_default() {
-  local key="$1" value="$2" file found=1
+  local key="$1" value="$2" file found=1 done_list
   for file in "$LARP_LINUX_DATA"/data/*/settings.ini; do
     [[ -f "$file" ]] || continue
     found=0
+    done_list="${file%/*}/linux-defaults"
+    grep -qxF "$key" "$done_list" 2>/dev/null && continue
     if grep -q "^$key = default\$" "$file"; then
       sed -i "s/^$key = default\$/$key = $value/" "$file"
     fi
+    printf '%s\n' "$key" >> "$done_list"
   done
   return "$found"
 }
