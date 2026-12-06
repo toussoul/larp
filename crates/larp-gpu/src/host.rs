@@ -13473,7 +13473,6 @@ impl Meter {
             if let Some(groups) = host().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
-            crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -13720,81 +13719,6 @@ mod meter_tests {
     }
 
     #[test]
-    fn reflex_sleeps_follow_the_frame_line_at_info_while_there_are_any() {
-        let _serial = serial();
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let reports =
-            tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
-                let hwnd = window();
-                let mut meter = Meter::new();
-                let _on = crate::reflex::testing::On::new();
-                // Three sleeps before the first report, one before the second
-                // (counted since the first only), none before the third.
-                [&[2_000, 4_000, 9_000][..], &[1_000], &[]].map(|sleeps| {
-                    for &us in sleeps {
-                        crate::reflex::testing::slept(us);
-                    }
-                    second(&mut meter, hwnd, 10, Duration::from_secs(5));
-                    std::mem::take(&mut *lines.lock().unwrap())
-                })
-            });
-        // Only the card's memory, where a device reports it, comes between.
-        let after = |report: &[String]| -> Option<String> {
-            let mut after = from_the_frame_line(report)[1..].iter();
-            after.find(|l| !l.starts_with("  card memory, ")).cloned()
-        };
-        let said = "  Reflex: 3 sleeps before a game tick since the last line, 5.0 ms on average, the longest 9.0 ms";
-        assert_eq!(after(&reports[0]).as_deref(), Some(said), "{reports:#?}");
-        let said = "  Reflex: 1 sleeps before a game tick since the last line, 1.0 ms on average, the longest 1.0 ms";
-        assert_eq!(after(&reports[1]).as_deref(), Some(said), "{reports:#?}");
-        from_the_frame_line(&reports[2]);
-        assert!(
-            !reports[2].iter().any(|l| l.contains("Reflex")),
-            "{reports:#?}"
-        );
-    }
-
-    #[test]
-    fn reflex_sleeps_are_not_said_while_reflex_is_off_nor_later() {
-        let _serial = serial();
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
-            let hwnd = window();
-            let mut meter = Meter::new();
-            {
-                // On with no game tick: counted for the diagnostics' line only.
-                let _on = crate::reflex::testing::On::new();
-                second(&mut meter, hwnd, 10, Duration::from_secs(5));
-            }
-            let on = std::mem::take(&mut *lines.lock().unwrap());
-            let counted = line(&on, "Reflex since the last line: ");
-            let none = "0 sleeps before a game tick, 0.0 ms on average, the longest 0.0 ms;";
-            assert!(counted.contains(none), "{counted}");
-            assert!(!on.iter().any(|l| l.starts_with("  Reflex")), "{on:#?}");
-            // Off: sleeps counted all the same are not said,
-            crate::reflex::testing::slept(3_000);
-            second(&mut meter, hwnd, 10, Duration::from_secs(5));
-            let off = std::mem::take(&mut *lines.lock().unwrap());
-            from_the_frame_line(&off);
-            assert!(!off.iter().any(|l| l.contains("Reflex")), "{off:#?}");
-            // nor once it is on again: they are not of the time since
-            // the last line.
-            let _on = crate::reflex::testing::On::new();
-            second(&mut meter, hwnd, 10, Duration::from_secs(5));
-        });
-        let lines = lines.lock().unwrap();
-        let counted = line(&lines, "Reflex since the last line: ");
-        assert!(
-            counted.contains("0 sleeps before a game tick, 0.0 ms on average, the longest 0.0 ms;"),
-            "{counted}"
-        );
-        assert!(
-            !lines.iter().any(|l| l.starts_with("  Reflex")),
-            "{lines:#?}"
-        );
-    }
-
-    #[test]
     fn the_card_memory_line_says_use_and_budget_in_megabytes() {
         let mb = |n: u64| n << 20;
         assert_eq!(
@@ -13979,7 +13903,6 @@ impl Host {
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
-            crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
