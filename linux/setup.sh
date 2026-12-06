@@ -82,6 +82,13 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   printf '  wineprefix:  %s\n' "$WINEPREFIX"
   printf '  gpu:         %s\n' "$GPU_VENDOR"
   printf '  proton:      %s\n' "${PROTON_DIR:-MISSING}"
+  if [[ -f "$WINEPREFIX/pfx/system.reg" ]]; then
+    if larp_prefix_is_win11 "$WINEPREFIX"; then
+      printf '  windows:     11\n'
+    else
+      printf '  windows:     10 or older (FSR frame generation needs 11: run setup)\n'
+    fi
+  fi
   printf '  umu-run:     %s\n' "$(command -v umu-run || echo MISSING)"
   printf '  winetricks:  %s\n' "$(command -v winetricks || echo MISSING)"
   if [[ -f "$WINEPREFIX/pfx/system.reg" ]]; then
@@ -151,6 +158,14 @@ export PROTONPATH="$PROTON_DIR"
 if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
   printf 'Initializing Proton prefix at %s...\n' "$WINEPREFIX"
   umu-run cmd /c exit 0
+fi
+
+# AMD: FSR's ML frame generation (4.0) refuses to start (FidelityFX error 6
+# at the context's creation) unless Windows reports 11; Proton's prefixes
+# report 10. Only where this Proton can run it (larp_proton_has_fsr4).
+if [[ "$GPU_VENDOR" == "amd" ]] && larp_proton_has_fsr4 "$PROTON_DIR" && ! larp_prefix_is_win11 "$WINEPREFIX"; then
+  printf 'Setting the Proton prefix to Windows 11 (for FSR frame generation)...\n'
+  umu-run winecfg -v win11
 fi
 
 if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then

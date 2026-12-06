@@ -102,6 +102,38 @@ larp_load_config() {
   export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
 }
 
+# Gives option $1 of the title's settings file (larp's F10 menu writes the
+# same file) the value $2 where it still says "default", in every title's
+# settings.ini under the data folder. Unlike LARP_* in the environment, which
+# wins over the file and so fixes the option in the menu, a value there can be
+# changed in game. Written once per file and option: "default" chosen later
+# in the menu (for frame generation: off) is kept. The files' options given
+# so far are listed in linux-defaults beside them. Returns 1 when there is no
+# settings file yet (before the first start): the caller then uses the
+# environment for this run.
+larp_settings_default() {
+  local key="$1" value="$2" file found=1 done_list
+  for file in "$LARP_LINUX_DATA"/data/*/settings.ini; do
+    [[ -f "$file" ]] || continue
+    found=0
+    done_list="${file%/*}/linux-defaults"
+    grep -qxF "$key" "$done_list" 2>/dev/null && continue
+    if grep -q "^$key = default\$" "$file"; then
+      sed -i "s/^$key = default\$/$key = $value/" "$file"
+    fi
+    printf '%s\n' "$key" >> "$done_list"
+  done
+  return "$found"
+}
+
+# Whether the prefix at $1 (umu's: its pfx/ holds system.reg) reports
+# Windows 11 (a build number of 22000 or more).
+larp_prefix_is_win11() {
+  awk '/^\[/ { s = /^\[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\]/ }
+       s && /^"CurrentBuildNumber"="/ { split($0, v, "\""); if (v[4] + 0 >= 22000) f = 1 }
+       END { exit !f }' "$1/pfx/system.reg" 2>/dev/null
+}
+
 # Whether the Proton at $1 can run FSR 4 in place of FSR 3.1.
 larp_proton_has_fsr4() {
   [[ -f "$1/proton" ]] &&
