@@ -219,7 +219,7 @@ pub fn run(
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
-    crate::hooks::reflex(&hash, image.base());
+    crate::hooks::frame_begin(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
@@ -351,7 +351,7 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 }
 
 /// Unless `LARP_UPSCALER=off`: the title's FidelityFX upscaler is answered
-/// by DLSS, FSR or DittoSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
+/// by FSR or DittoSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
@@ -362,7 +362,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         return Ok(());
     }
     let not_used = |why: &str| {
-        println!("dlss           not used: {why}");
+        println!("upscaler       not used: {why}");
         dlss::not_used(why);
     };
     const DLL: &str = "amd_fidelityfx_loader_xbox";
@@ -384,23 +384,22 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     let mut ready = false;
     let (amd, ditto) = (larp_hle::ffx::Library::Amd, larp_hle::ffx::Library::Ditto);
     for (upscaler, name, prepared) in [
-        (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", larp_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare(ditto)),
     ] {
         match prepared {
             Ok(line) => {
-                println!("dlss           {name}: {line}");
+                println!("upscaler       {name}: {line}");
                 ready = true;
             }
             Err(why) => {
-                println!("dlss           {name} not there: {why}");
+                println!("upscaler       {name} not there: {why}");
                 dlss::missing(upscaler, &why);
             }
         }
     }
     if !ready {
-        not_used("neither DLSS, FSR nor DittoSR is there");
+        not_used("neither FSR nor DittoSR is there");
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -413,10 +412,9 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     if crate::hooks::upscaler_mode(image.base(), &mode) {
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
-        // Each generator's answer: NGX's where DLSS's prepare made it
-        // ready, AMD's where its runtime loads (`larp_hle::ffx::prepare`).
+        // Each generator's answer: AMD's where its runtime loads (`larp_hle::ffx::prepare`).
         for line in larp_hle::dlssfg::prepare() {
-            println!("dlss           {line}");
+            println!("upscaler       {line}");
         }
     }
     Ok(())
@@ -646,11 +644,8 @@ mod prompt_style_tests {
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
-/// does not give is taken from it. Also reads NVIDIA's shader heap for the
-/// menu. Run before anything reads them (the advisor, the mods, the title).
+/// does not give is taken from it. Run before anything reads them (the advisor, the mods, the title).
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    #[cfg(windows)]
-    larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -658,7 +653,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 7] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 6] = [
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
@@ -666,7 +661,6 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("ds_triggers", "LARP_DS_TRIGGERS", |v| (v == "1").then_some("1")),
-        ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),

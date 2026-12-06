@@ -97,7 +97,6 @@ larp_load_config() {
 
   export LARP_LINUX_DATA
   export LARP_LINUX_CACHE
-  export LARP_LINUX_DLSS_DIR="${LARP_LINUX_DLSS_DIR:-$LARP_LINUX_DATA/dlss}"
   export LARP_LINUX_FSR_DIR="${LARP_LINUX_FSR_DIR:-$LARP_LINUX_DATA/fsr}"
   export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
 }
@@ -253,26 +252,23 @@ larp_detect_gpu() {
   local override="${LARP_LINUX_GPU:-auto}"
   override="${override,,}"
   case "$override" in
-    nvidia|amd)
+    amd)
       printf '%s\n' "$override"
       return 0
       ;;
   esac
 
-  local vendor_file vendor has_nvidia=0 has_amd=0
+  local vendor_file vendor has_amd=0
   for vendor_file in /sys/class/drm/card*/device/vendor; do
     [[ -r "$vendor_file" ]] || continue
     vendor="$(<"$vendor_file")"
     vendor="${vendor,,}"
     case "$vendor" in
-      0x10de) has_nvidia=1 ;;
       0x1002) has_amd=1 ;;
     esac
   done
 
-  if [[ "$has_nvidia" -eq 1 ]]; then
-    printf 'nvidia\n'
-  elif [[ "$has_amd" -eq 1 ]]; then
+  if [[ "$has_amd" -eq 1 ]]; then
     printf 'amd\n'
   else
     printf 'unknown\n'
@@ -300,24 +296,6 @@ larp_has_old_d3dcompiler() {
   [[ -f "$dll" ]] && [[ "$(sha256sum "$dll" | cut -d ' ' -f 1)" == "e994847e01a6f1e4cbdc5a864616ac262f67ee4f14db194984661a8d927ab7f4" ]]
 }
 
-
-larp_find_nvidia_wine_dir() {
-  local dirs=(
-    "/run/opengl-driver/lib/nvidia/wine"
-    "/usr/lib/nvidia/wine"
-    "/usr/lib64/nvidia/wine"
-    "/usr/lib/x86_64-linux-gnu/nvidia/wine"
-    "/usr/lib/x86_64-linux-gnu/GL/default/lib/nvidia/wine"
-  )
-  local d
-  for d in "${dirs[@]}"; do
-    if [[ -d "$d" ]]; then
-      printf '%s\n' "$d"
-      return 0
-    fi
-  done
-  return 1
-}
 
 larp_collect_pv_paths() {
   local -a raw_paths=()

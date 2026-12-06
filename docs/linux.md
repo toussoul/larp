@@ -10,7 +10,7 @@ This repository contains **zero** game files, Windows system DLLs, MSVC/Windows 
 - **Proton**: installed locally through Steam (`Proton - Experimental` recommended).
 - **Windows cross-compilation SDK**: downloaded locally at build time by `cargo-xwin` into your user cache (never committed to the repo).
 - **Native `d3dcompiler_47.dll`**: fetched locally into your Proton prefix at setup time via `winetricks` (`linux/setup.sh`). If winetricks installs the known 2013 version, setup upgrades its 64-bit DLL from Microsoft's Windows SDK because it cannot compile shader model 5.1.
-- **Optional NVIDIA DLSS / AMD FSR DLLs**: `nvngx_dlssg.dll` / `nvngx_dlssd.dll` come from your installed NVIDIA driver's Wine directory, while `nvngx_dlss.dll` (or AMD FidelityFX DLLs) must be supplied from your own game or SDK copy.
+- **AMD FSR DLLs**: AMD's FidelityFX DLLs, fetched by `linux/setup.sh` (this branch has no NVIDIA DLSS path).
 
 Runtime caches, saves, logs, and the Proton prefix are always kept outside the repository because of `.larp-root` (`~/.local/share/larp` and `~/.cache/larp` by default, or `LARP_HOME` if configured).
 
@@ -55,13 +55,13 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
    Pass `--diag` for diagnostics builds or `--tracy` for Tracy builds.
 
-2. **Prepare runtime directories, Proton prefix, native `d3dcompiler_47.dll`, and NVIDIA DLSS links:**
+2. **Prepare runtime directories, Proton prefix, and native `d3dcompiler_47.dll`:**
 
    ```bash
    ./linux/setup.sh
    ```
 
-   If using NVIDIA DLSS upscaling, pass `--dlss-dir /path/to/folder/with/nvngx_dlss.dll` (or copy `nvngx_dlss.dll` into `~/.local/share/larp/dlss/`). Run `./linux/setup.sh --check` at any time for a read-only status summary.
+   Run `./linux/setup.sh --check` at any time for a read-only status summary.
 
 3. **Launch the title:**
 
@@ -88,16 +88,12 @@ Once configured, you can start the game simply with:
 ./linux/run.sh
 ```
 
-`linux/run.sh` automatically exposes non-standard directories (and any resolved symlink targets, such as external DLSS DLLs) to Proton's `steamrt4` container via `PRESSURE_VESSEL_FILESYSTEMS_RW`.
+`linux/run.sh` automatically exposes non-standard directories (and any resolved symlink targets) to Proton's `steamrt4` container via `PRESSURE_VESSEL_FILESYSTEMS_RW`.
 
 ---
 
 ## GPU & Driver Notes
 
-### NVIDIA
-
-- Enables `PROTON_FORCE_NVAPI=1`, `VKD3D_FILTER_DEVICE_NAME=NVIDIA`, `DXVK_FILTER_DEVICE_NAME=NVIDIA`, and persistent NVIDIA GL/Vulkan shader caches outside the repo.
-- Enables `LARP_UPSCALER=dlss`, `LARP_UPSCALER_SCALE=balanced`, and `LARP_REFLEX=boost` when `nvngx_dlss.dll` is present, plus `LARP_FRAME_GENERATION=2x` (`LARP_FRAME_GENERATOR=dlss`) when `nvngx_dlssg.dll` is linked.
 - `VKD3D_CONFIG=pipeline_library_app_cache` keeps compiled pipelines in `larp`'s own disk cache instead of duplicating them in `vkd3d-proton.cache`.
 
 ### AMD

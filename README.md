@@ -4,6 +4,8 @@ A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
 compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies.
 
+> **Branch `linux-amd-only`:** every NVIDIA-specific path (DLSS, DLSS frame generation, Streamline, Reflex, NVAPI, Aftermath, NVIDIA Image Scaling, the shader heap tool, MFG Unlocker) is removed. Upscaling and frame generation are AMD FSR, MVFG or DittoSR. The Windows guides below still describe the upstream build.
+
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.

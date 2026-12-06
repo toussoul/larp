@@ -1746,12 +1746,6 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
     }
     tracing::error!("{text}");
-    // The card driver's dump of the fault, if Aftermath is on: written by
-    // a thread of the driver's, which the end of the process would cut off.
-    #[cfg(feature = "aftermath")]
-    if removed {
-        crate::aftermath::wait_dump();
-    }
     // vkd3d-proton marks the device removed before it writes its fault
     // report (up to 5 s to see the loss, 1 s for the driver's report: its
     // `device.c`, `d3d12_device_report_fault`); ending the process at once
@@ -1871,9 +1865,6 @@ fn create() -> windows::core::Result<Host> {
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
     crate::pix::load();
-    // And NVIDIA's Aftermath takes no device made before it was enabled.
-    #[cfg(feature = "aftermath")]
-    crate::aftermath::enable();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer under its switch, in every build: a fault that
@@ -1917,11 +1908,6 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it");
             }
         }
-        // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
-        // loaded before the device. Unset, nothing of it is loaded or run.
-        if crate::slfg::backend_streamline() {
-            crate::slfg::init();
-        }
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -1930,8 +1916,6 @@ fn create() -> windows::core::Result<Host> {
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
         crate::tdr::log();
-        #[cfg(feature = "aftermath")]
-        crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
@@ -1952,15 +1936,10 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        // With Streamline's frame generation the direct queue is made through
-        // its device proxy (the native queue behind it is ours to submit on).
-        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
-            Some(queue) => queue,
-            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            })?,
-        };
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })?;
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::COMPUTE_TYPE,
             ..Default::default()
@@ -2810,24 +2789,14 @@ pub(crate) fn heap_kind(resource: &ID3D12Resource) -> String {
 }
 
 /// Whether host objects are named: with device-removed data on, whose
-/// report names the allocations a page fault hit; with NVIDIA's Aftermath
-/// on (`crate::aftermath`, a build with the `aftermath` feature), whose dump names the resource a faulting
-/// address lay in, alive or destroyed; or with `LARP_NAME_OBJECTS` set
-/// (in every build), for a report taken outside the program: the same dump
-/// through Nsight's crash-dump monitor (under vkd3d-proton the names reach
-/// the driver only with `debug_utils` in `VKD3D_CONFIG`).
-/// `crate::aftermath::wanted`, in a build with the `aftermath` feature.
-fn aftermath_wanted() -> bool {
-    #[cfg(feature = "aftermath")]
-    return crate::aftermath::wanted();
-    #[cfg(not(feature = "aftermath"))]
-    false
-}
-
+/// report names the allocations a page fault hit; or with
+/// `LARP_NAME_OBJECTS` set (in every build), for a report taken outside the
+/// program (under vkd3d-proton the names reach the driver only with
+/// `debug_utils` in `VKD3D_CONFIG`).
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_on() || aftermath_wanted() || std::env::var_os("LARP_NAME_OBJECTS").is_some()
+        dred_on() || std::env::var_os("LARP_NAME_OBJECTS").is_some()
     })
 }
 
@@ -10135,12 +10104,12 @@ impl Host {
             text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
             // No list in flight and no faulting address: the GPU was not
             // stopped in a command of ours. The removal came from outside the
-            // lists (the driver itself, e.g. NVIDIA's shader heap filled, or
+            // lists (the driver itself, or
             // a reset), which a switch on what the lists do will not change.
             if progress.is_empty() && fault_va.is_none() {
                 text.push_str(
                     "; no list was in flight and no page fault: the device was removed outside our command \
-                     lists (on NVIDIA check the shader heap: larp.exe nv-profile)",
+                     lists",
                 );
             }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
@@ -12773,13 +12742,9 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-/// The swap chain's back buffers: `LARP_SWAP_BUFFERS` (`2..=4`), Streamline's
-/// count when active, `3` by default on Wine UMA hosts when frame generation is
+/// The swap chain's back buffers: `LARP_SWAP_BUFFERS` (`2..=4`), `3` by default on Wine UMA hosts when frame generation is
 /// active/asked (avoiding backbuffer acquisition stalls), else `2`.
 fn buffers() -> u32 {
-    if crate::slfg::ready() {
-        return crate::slfg::buffers();
-    }
     static ASKED: OnceLock<Option<u32>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
         std::env::var("LARP_SWAP_BUFFERS")
@@ -13186,7 +13151,6 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
-            crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -13428,7 +13392,6 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
-            crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -13457,12 +13420,7 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        // Streamline's frame generation (`crate::slfg`): the swap chain is
-        // its own and generates at our present; larp's own stays out.
-        let streamline = crate::slfg::live();
-        if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
-        {
+        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -13574,13 +13532,7 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
-                }
                 presented(p.swap_chain.Present(0, present_flags()));
-                if streamline {
-                    crate::slfg::after_present();
-                }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -13632,26 +13584,9 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            // With Streamline's frame generation: through its factory proxy
-            // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
-                Some(Ok(swap_chain)) => {
-                    crate::slfg::swap_chain_made(true, None);
-                    swap_chain
-                }
-                Some(Err(e)) => {
-                    crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
-                }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
-            };
+            let swap_chain = factory
+                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                .cast::<IDXGISwapChain3>()?;
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -13909,36 +13844,6 @@ impl Host {
         self.cache_coherent_uma
     }
 
-    /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
-    pub(crate) fn is_discrete_nvidia(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
-    }
-
-    /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
-    /// Windows (`VendorId == 0x10de` and `!on_wine()`), via `IDXGIAdapter::CheckInterfaceSupport`.
-    pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
-        static VERSION: OnceLock<Option<u32>> = OnceLock::new();
-        *VERSION.get_or_init(|| {
-            if on_wine() {
-                return None;
-            }
-            let adapter = self.adapter.as_ref()?;
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let desc = unsafe { adapter.GetDesc1() }.ok()?;
-            if desc.VendorId != 0x10de {
-                return None;
-            }
-            // SAFETY: queries the UMD version for IDXGIDevice on this adapter.
-            let umd = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
-            let c = ((umd >> 16) & 0xffff) as u32;
-            let d = (umd & 0xffff) as u32;
-            Some((c % 10) * 10_000 + d)
-        })
-    }
-
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
@@ -14078,23 +13983,16 @@ impl Host {
     }
 
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
-    /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
-    /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
-    /// discrete NVIDIA cards whose BAR1 exceeds 256 MiB (e.g. RTX 20 Turing
-    /// with expanded BAR1 or Windows 10 / pre-24H2 RTX 30/40/50 with ReBAR).
+    /// (unordered access). Only where the device has
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD`.
     pub(crate) fn card_mapped_buffer_as(
         &self,
         pool: Pool,
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        #[derive(Clone, Copy)]
-        enum Kind {
-            GpuUpload,
-            Cvv,
-        }
-        static KIND: OnceLock<Option<Kind>> = OnceLock::new();
-        let kind = (*KIND.get_or_init(|| {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        let supported = *SUPPORTED.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: a plain query into a struct of its size.
             let asked = unsafe {
@@ -14104,39 +14002,13 @@ impl Host {
                     size_of_val(&options) as u32,
                 )
             };
-            if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
-                tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
-                crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
-                Some(Kind::GpuUpload)
-            } else if self.is_discrete_nvidia()
-                && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
-            {
-                if crate::nvapi::has_expanded_bar(total) {
-                    let mib = total >> 20;
-                    tracing::info!(
-                        supported = true,
-                        way = "NVAPI CVV",
-                        cvv_mib = mib,
-                        "card memory the CPU maps"
-                    );
-                    crate::nvapi::note_status(format!("active: NVAPI CVV ({mib} MiB BAR1)"));
-                    Some(Kind::Cvv)
-                } else {
-                    let mib = total >> 20;
-                    tracing::info!(
-                        supported = false,
-                        cvv_mib = mib,
-                        "card memory the CPU maps (NVAPI CVV is not larger than 256 MiB)"
-                    );
-                    crate::nvapi::note_status(format!("inactive: BAR1 only {mib} MiB (needs > 256 MiB)"));
-                    None
-                }
-            } else {
-                tracing::info!(supported = false, "card memory the CPU maps");
-                crate::nvapi::note_status("off or unavailable");
-                None
-            }
-        }))?;
+            let supported = asked.is_ok() && options.GPUUploadHeapSupported.as_bool();
+            tracing::info!(supported, way = "GPU_UPLOAD", "card memory the CPU maps");
+            supported
+        });
+        if !supported {
+            return None;
+        }
         let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -14149,50 +14021,23 @@ impl Host {
             Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
             ..Default::default()
         };
-        // Keep `placed_heap` declared before `buffer` so on any error path `buffer` drops first.
-        let mut placed_heap: Option<ID3D12Heap> = None;
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
-            let created = match kind {
-                Kind::GpuUpload => self.device.CreateCommittedResource(
+            self.device
+                .CreateCommittedResource(
                     &reported_heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
                     &mut buffer,
-                ),
-                Kind::Cvv => {
-                    let heap = crate::nvapi::create_cpu_visible_heap(&self.device, size);
-                    match heap {
-                        Ok(heap) => {
-                            let r = self.device.CreatePlacedResource(
-                                &heap,
-                                0,
-                                &desc,
-                                D3D12_RESOURCE_STATE_COMMON,
-                                None,
-                                &mut buffer,
-                            );
-                            placed_heap = Some(heap);
-                            r
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-            };
-            created.and_then(|()| {
-                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                if let Some(heap) = &placed_heap {
-                    // Keep the NVAPI CVV heap alive at least as long as its placed buffer.
-                    const CVV_HEAP_KEY: windows::core::GUID =
-                        windows::core::GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
-                    b.SetPrivateDataInterface(&CVV_HEAP_KEY, heap)?;
-                }
-                b.Map(0, None, Some(&mut data))
-            })
+                )
+                .and_then(|()| {
+                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    b.Map(0, None, Some(&mut data))
+                })
         };
         match made {
             Ok(()) => Some((

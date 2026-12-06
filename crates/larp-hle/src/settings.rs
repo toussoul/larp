@@ -84,7 +84,7 @@ impl Opt {
                 When::Start("no hook of the condition of the settings manager's update")
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+                When::Start("FSR is not there, or no hook of the title's frame reset")
             }
             w => w,
         }
@@ -107,12 +107,7 @@ impl Opt {
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = larp_core::i18n::text("menu.value.default");
-                let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => {
-                        larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
-                    }
-                    _ => display_choice(self.def.target, ours),
-                };
+                let ours_label = display_choice(self.def.target, ours);
                 format!("{default_word} ({ours_label})")
             }
             None => {
@@ -237,7 +232,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -256,11 +251,6 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" | "no" => Some(0.0),
-            "1" | "on" | "true" | "yes" => Some(1.0),
-            _ => None,
         },
         Target::Language => {
             let trimmed = text.trim();
@@ -285,13 +275,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
-    use larp_gpu::reflex::{self, Mode};
     match target {
-        Target::Reflex => reflex::set(match value {
-            Some(0.0) => Mode::Off,
-            Some(2.0) => Mode::Boost,
-            _ => Mode::On,
-        }),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -303,7 +287,6 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
-        Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 9] =
@@ -349,7 +332,6 @@ fn display_choice(target: Target, text: &str) -> String {
 /// for the menu, empty with nothing to say.
 fn ours_status(target: Target) -> String {
     match target {
-        Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
@@ -357,12 +339,11 @@ fn ours_status(target: Target) -> String {
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
-        Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
-pub use extra::{set_by_menu, shader_heap_is};
+pub use extra::set_by_menu;
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -760,7 +741,6 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
                 read(block, height_at, Kind::U32) as u32,
             )),
             Target::UpscalerScale
-            | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
             | Target::HudPlacement
@@ -769,7 +749,6 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Language => None,
         }
@@ -807,7 +786,6 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 }
             }
             Target::UpscalerScale
-            | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
             | Target::HudPlacement
@@ -816,7 +794,6 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Language => {}
         }

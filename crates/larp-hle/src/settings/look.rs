@@ -45,8 +45,6 @@ pub(super) enum Item {
     See,
     /// The size of the new look's text.
     Text,
-    /// NVIDIA's shader heap.
-    Heap,
     /// One of `super::extra::STARTS`.
     Start(usize),
     /// Starts the game again (two presses).
@@ -90,7 +88,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
+        &[("look.section.memory", &["+stream_budget", "+card_budget"])],
     ),
     (
         "look.tab.upscaling",
@@ -103,8 +101,6 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.frames",
         &[
             ("look.section.generation", &["frame_generation", "frame_generator"]),
-            ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
@@ -154,9 +150,6 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*text" {
                                 return Some(Item::Text);
-                            }
-                            if k == "*heap" {
-                                return Some(Item::Heap);
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
@@ -214,10 +207,6 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
-        Item::Heap => {
-            let now = super::extra::asked().or(super::extra::heap().flatten());
-            Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
-        }
         Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
@@ -239,13 +228,6 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
-        Item::Heap => {
-            let mb = super::extra::HEAPS[to];
-            let now = super::extra::asked().or(super::extra::heap().flatten());
-            if Some(mb) != now && !super::extra::set_heap(mb) {
-                s.menu.note = Some(t("look.heap.refused").to_owned());
-            }
-        }
         Item::Start(i) => {
             if super::extra::current(s, i) != to {
                 super::extra::set(s, i, to);
@@ -343,20 +325,6 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 let n = TEXTS.len();
                 let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0));
-            }
-            Some(Item::Heap) => {
-                if act & RESET == 0 {
-                    let now = super::extra::asked().or(super::extra::heap().flatten());
-                    let to = match now {
-                        Some(1024) if !back => 2048,
-                        Some(2048) if back => 1024,
-                        Some(mb @ (1024 | 2048)) => mb,
-                        _ => if back { 2048 } else { 1024 },
-                    };
-                    if Some(to) != now && !super::extra::set_heap(to) {
-                        s.menu.note = Some(t("look.heap.refused").to_owned());
-                    }
-                }
             }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
@@ -467,13 +435,6 @@ fn text_size(s: &State) -> (&'static str, &'static str, f32) {
     TEXTS.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(TEXTS[0])
 }
 
-fn heap_name(mb: Option<u32>) -> String {
-    match mb {
-        Some(mb) => format!("{mb} MiB"),
-        None => format!("512 MiB ({})", t("look.heap.driver_default")),
-    }
-}
-
 fn console_name(series_s: bool) -> &'static str {
     if series_s { "Xbox Series S" } else { "Xbox Series X" }
 }
@@ -522,20 +483,6 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
-                Item::Heap => {
-                    let read = super::extra::heap();
-                    let pending = super::extra::asked().is_some_and(|a| Some(Some(a)) != read);
-                    pending_any |= pending;
-                    let shown = super::extra::asked().map(Some).or(read);
-                    Line::Row {
-                        label: t("look.heap.label").to_owned(),
-                        value: shown.map_or_else(|| t("look.heap.unknown").to_owned(), heap_name),
-                        values: super::extra::HEAPS.iter().map(|&mb| heap_name(Some(mb))).collect(),
-                        control: Control::Choice,
-                        dim: read.is_none(),
-                        pending,
-                    }
-                }
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::current(s, i);
@@ -624,22 +571,6 @@ fn view(s: &State) -> View {
             TEXTS.iter().map(|x| (t(x.1).to_owned(), x.0 == text_size(s).0)).collect(),
             Vec::new(),
         ),
-        Some(Item::Heap) => {
-            let read = super::extra::heap();
-            let mut notes = vec![t("look.heap.admin").to_owned()];
-            if read.is_none() {
-                notes.push(t("look.heap.unknown").to_owned());
-            }
-            if let Some(a) = super::extra::asked() {
-                notes.push(format!("\t{}", larp_core::i18n::format("look.heap.asked", &[&heap_name(Some(a))])));
-            }
-            (
-                t("look.heap.label").to_owned(),
-                t("look.heap.about").to_owned(),
-                super::extra::HEAPS.iter().map(|&mb| (heap_name(Some(mb)), read == Some(Some(mb)))).collect(),
-                notes,
-            )
-        }
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
@@ -787,7 +718,7 @@ fn output_size(s: &State) -> (u32, u32) {
     }
 }
 
-/// Whether DLSS or FSR upscales (the default is the layer's DLSS or FSR).
+/// Whether FSR upscales (the default is the layer's FSR).
 fn upscaler_on(s: &State) -> bool {
     opt_of(s, "upscaler").and_then(value_of).is_none_or(|v| v != 0.0)
 }

@@ -99,7 +99,6 @@ experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
 ge="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16"
 fake_proton "$ge" fsr4
 check "AMD: a valid FSR 4 Proton is preferred to Experimental" "$(pick "$home" amd)" "$ge"
-check "NVIDIA: Experimental, as before" "$(pick "$home" nvidia)" "$experimental"
 check "AMD: an explicit PROTONPATH is not overridden" "$(pick "$home" amd "$experimental")" "$experimental"
 
 home="$(fake_home)"

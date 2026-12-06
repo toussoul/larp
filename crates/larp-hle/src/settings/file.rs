@@ -156,7 +156,7 @@ fn localize_start_reason(why: &str) -> &str {
     let key = match why {
         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
-        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
+        "FSR is not there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         _ => return why,
     };
     larp_core::i18n::text(key)
@@ -219,9 +219,9 @@ mod tests {
     fn a_byte_order_mark_does_not_hide_the_first_line() {
         // Notepad's "UTF-8 with BOM" and PowerShell 5's `-Encoding UTF8`
         // start the file with U+FEFF.
-        let file = File::parse("\u{FEFF}upscaler = fsr ; comment\n[picture]\nreflex = on\n");
+        let file = File::parse("\u{FEFF}upscaler = fsr ; comment\n[picture]\ntaa = on\n");
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(entries, [("upscaler", "fsr"), ("reflex", "on")]);
+        assert_eq!(entries, [("upscaler", "fsr"), ("taa", "on")]);
         assert_eq!(file.strays().count(), 0);
 
         let commented = File::parse("\u{FEFF}; The settings\n[picture]\n");

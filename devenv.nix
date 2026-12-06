@@ -22,7 +22,7 @@
       exec = ''exec "$DEVENV_ROOT/linux/build.sh" "$@"'';
     };
     larp-setup = {
-      description = "Initialize Proton prefix, native d3dcompiler_47.dll, and DLSS links";
+      description = "Initialize Proton prefix, and native d3dcompiler_47.dll";
       exec = ''exec "$DEVENV_ROOT/linux/setup.sh" "$@"'';
     };
     larp-run = {

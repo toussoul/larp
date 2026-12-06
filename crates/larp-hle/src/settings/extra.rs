@@ -1,10 +1,8 @@
 //! The new look's rows for what the layer reads at its start from
 //! elsewhere than the settings file: the start options kept in the menu's
 //! own file (read by `larp run` before the title starts, the environment
-//! and the command line going first), the mouse and camera lines of
-//! `controls.ini` (read by `crate::modules::gameinput`), and NVIDIA's
-//! shader heap (read at the start, set by `larp nv-profile` as
-//! Administrator).
+//! and the command line going first), and the mouse and camera lines of
+//! `controls.ini` (read by `crate::modules::gameinput`).
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -58,7 +56,6 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_PROMPTS"),
     },
     Start { key: "ds_triggers", store: Store::Menu, values: OFF_ON, first: Some("LARP_DS_TRIGGERS") },
-    Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
@@ -215,67 +212,6 @@ pub(super) fn restart() -> bool {
             false
         }
     }
-}
-
-// ------------------------------------------------------------ shader heap
-
-/// NVIDIA's shader heap for larp.exe as read at the start: none if it
-/// could not be read (no NVIDIA driver), else the profile's size in MiB
-/// (none: the driver's default, 512).
-static HEAP: Mutex<Option<Option<u32>>> = Mutex::new(None);
-
-/// The shader heap as `larp run` read it at the start.
-pub fn shader_heap_is(read: Option<Option<u32>>) {
-    *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
-}
-
-pub(super) fn heap() -> Option<Option<u32>> {
-    *HEAP.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The sizes `larp nv-profile` sets.
-pub(super) const HEAPS: [u32; 2] = [1024, 2048];
-
-/// The heap's size asked of `larp nv-profile` in this run, if any.
-static ASKED: Mutex<Option<u32>> = Mutex::new(None);
-
-pub(super) fn asked() -> Option<u32> {
-    *ASKED.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-#[link(name = "shell32")]
-unsafe extern "system" {
-    fn ShellExecuteW(
-        hwnd: *mut std::ffi::c_void,
-        verb: *const u16,
-        file: *const u16,
-        params: *const u16,
-        dir: *const u16,
-        show: i32,
-    ) -> isize;
-}
-
-/// Runs `larp nv-profile --mb <mb>` as Administrator (Windows asks first)
-/// for larp.exe and the title's executable. True if it was started.
-pub(super) fn set_heap(mb: u32) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let mut params = format!("nv-profile --mb {mb}");
-    // `larp run <title exe> ...`: the title's executable by its name.
-    if let Some(title) = std::env::args().nth(2).as_deref().and_then(|a| std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()))
-        && title.to_ascii_lowercase().ends_with(".exe")
-    {
-        params.push_str(&format!(" --exe \"{title}\""));
-    }
-    let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&params));
-    // SAFETY: zero-ended strings that live through the call; no window.
-    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 0) };
-    let started = r > 32;
-    if started {
-        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
-    }
-    println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
-    started
 }
 
 #[cfg(test)]

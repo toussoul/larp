@@ -420,7 +420,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         |[own, shared]| {
             format!(
                 "the system's count: the card's own memory in use {} of a budget of {}, the PC's shared with the card in \
-                 use {} of {}; on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, \
+                 use {} of {}; on the card and in no pool (the runtime's and the driver's, the swap chain, \
                  pipelines, descriptor heaps): {}",
                 mb(own[1]),
                 mb(own[0]),

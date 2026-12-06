@@ -13,18 +13,16 @@ CHECK_ONLY=0
 SKIP_D3DCOMPILER=0
 FORCE_D3DCOMPILER=0
 SKIP_FSR=0
-DLSS_SOURCE_ARG=""
 
 usage() {
   cat <<'EOF'
 Usage: linux/setup.sh [options]
 
-Prepare runtime directories, Proton prefix, native d3dcompiler_47.dll (for ray tracing),
-and optional NVIDIA DLSS symlinks outside the larp repository.
+Prepare runtime directories, Proton prefix and native d3dcompiler_47.dll (for ray tracing)
+outside the larp repository.
 
 Options:
   --check              Check current Linux setup status without modifying anything
-  --dlss-dir <dir>     Copy/symlink user-provided nvngx_dlss.dll from <dir>
   --skip-d3dcompiler   Skip winetricks installation of native d3dcompiler_47.dll
   --force-d3dcompiler  Reinstall native d3dcompiler_47.dll via winetricks even if present
   --skip-fsr           AMD: do not fetch AMD's signed FidelityFX DLLs (FSR 4 upscaling and frame generation)
@@ -38,14 +36,6 @@ while [[ $# -gt 0 ]]; do
     --check)
       CHECK_ONLY=1
       shift
-      ;;
-    --dlss-dir)
-      if [[ $# -lt 2 ]]; then
-        printf 'error: --dlss-dir requires a directory argument.\n' >&2
-        exit 1
-      fi
-      DLSS_SOURCE_ARG="$2"
-      shift 2
       ;;
     --skip-d3dcompiler)
       SKIP_D3DCOMPILER=1
@@ -103,15 +93,6 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   else
     printf '  d3dcompiler: missing or Wine builtin (host ray tracing disabled)\n'
   fi
-  if [[ "$GPU_VENDOR" == "nvidia" ]]; then
-    for dll in nvngx_dlss.dll nvngx_dlssg.dll nvngx_dlssd.dll; do
-      if [[ -e "$LARP_LINUX_DLSS_DIR/$dll" ]]; then
-        printf '  %s: present (%s)\n' "$dll" "$LARP_LINUX_DLSS_DIR/$dll"
-      else
-        printf '  %s: missing in %s\n' "$dll" "$LARP_LINUX_DLSS_DIR"
-      fi
-    done
-  fi
   exit 0
 fi
 
@@ -138,7 +119,6 @@ fi
 
 mkdir -p \
   "$LARP_LINUX_DATA/data" \
-  "$LARP_LINUX_DLSS_DIR" \
   "$LARP_LINUX_FSR_DIR" \
   "$WINEPREFIX" \
   "$LARP_LINUX_CACHE/gl-shader-cache" \
@@ -194,36 +174,6 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
       cp -n "$dll" "$dll.old-2013"
       cp "$tmp/fil3585cb2ea5db13cc0838f8d06b5c9679" "$dll"
     )
-  fi
-fi
-
-if [[ "$GPU_VENDOR" == "nvidia" ]]; then
-  nv_wine_dir="$(larp_find_nvidia_wine_dir || true)"
-  if [[ -n "$nv_wine_dir" ]]; then
-    for dll in nvngx_dlssg.dll nvngx_dlssd.dll; do
-      if [[ ! -e "$LARP_LINUX_DLSS_DIR/$dll" && -e "$nv_wine_dir/$dll" ]]; then
-        ln -s "$nv_wine_dir/$dll" "$LARP_LINUX_DLSS_DIR/$dll"
-        printf 'Linked %s -> %s\n' "$LARP_LINUX_DLSS_DIR/$dll" "$nv_wine_dir/$dll"
-      fi
-    done
-  fi
-
-  dlss_src="${DLSS_SOURCE_ARG:-${LARP_DLSS_SOURCE_DIR:-}}"
-  if [[ -n "$dlss_src" ]]; then
-    if [[ -f "$dlss_src/nvngx_dlss.dll" ]]; then
-      ln -sf "$(larp_abspath "$dlss_src/nvngx_dlss.dll")" "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll"
-      printf 'Linked user-supplied nvngx_dlss.dll from %s\n' "$dlss_src"
-    else
-      printf 'warning: --dlss-dir / LARP_DLSS_SOURCE_DIR (%s) does not contain nvngx_dlss.dll\n' "$dlss_src" >&2
-    fi
-  fi
-
-  if [[ ! -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
-    cat <<EOF
-note: nvngx_dlss.dll was not found in $LARP_LINUX_DLSS_DIR.
-NVIDIA DLSS upscaling requires you to supply your own nvngx_dlss.dll (not included with drivers or larp).
-Copy or symlink nvngx_dlss.dll into $LARP_LINUX_DLSS_DIR, or re-run with --dlss-dir /path/to/dir.
-EOF
   fi
 fi
 

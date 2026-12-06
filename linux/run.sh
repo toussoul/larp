@@ -27,7 +27,7 @@ Options:
   --dry-run                Prepare without passing --execute to larp.exe
   --setup                  Run linux/setup.sh before launching
   --profile <name>         Binary profile: release (default), diag, or tracy
-  --gpu <auto|nvidia|amd>  Override GPU vendor detection
+  --gpu <auto|amd>         Override GPU vendor detection
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
@@ -55,7 +55,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --gpu)
       if [[ $# -lt 2 ]]; then
-        printf 'error: --gpu requires auto, nvidia, or amd.\n' >&2
+        printf 'error: --gpu requires auto or amd.\n' >&2
         exit 1
       fi
       export LARP_LINUX_GPU="$2"
@@ -208,32 +208,7 @@ export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 
-dlss_symlinks=()
 case "$GPU_VENDOR" in
-  nvidia)
-    export PROTON_FORCE_NVAPI="${PROTON_FORCE_NVAPI:-1}"
-    export VKD3D_FILTER_DEVICE_NAME="${VKD3D_FILTER_DEVICE_NAME:-NVIDIA}"
-    export DXVK_FILTER_DEVICE_NAME="${DXVK_FILTER_DEVICE_NAME:-NVIDIA}"
-    export __GL_SHADER_DISK_CACHE="${__GL_SHADER_DISK_CACHE:-1}"
-    export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}"
-    export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$LARP_LINUX_CACHE/gl-shader-cache}"
-
-    if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
-      export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$(larp_to_wine_path "$LARP_LINUX_DLSS_DIR")}"
-      export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
-      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
-      export LARP_REFLEX="${LARP_REFLEX:-boost}"
-      dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll")
-      if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
-        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
-        export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-dlss}"
-        dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll")
-      fi
-      if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssd.dll" ]]; then
-        dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlssd.dll")
-      fi
-    fi
-    ;;
   amd)
     export AMD_VULKAN_ICD="${AMD_VULKAN_ICD:-RADV}"
     # The glass prepass is left out for AMD's Windows compiler (amdxc64), which
@@ -257,8 +232,7 @@ case "$GPU_VENDOR" in
     if [[ -n "${LARP_FSR_PATH:-}" ]]; then
       export LARP_UPSCALER="${LARP_UPSCALER:-fsr}"
       export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
-      # FSR's ML frame generation (4.0) where this Proton offers it, as DLSS
-      # frame generation is on by default where nvngx_dlssg.dll is. Without
+      # FSR's ML frame generation (4.0) where this Proton offers it. Without
       # it only FSR 3.1's would run: left off. Given as the settings file's
       # value, so the F10 menu can still change it (off, or MVFG up to 4x);
       # LARP_FRAME_GENERATION / LARP_FRAME_GENERATOR still win when set.
@@ -276,9 +250,7 @@ PV_RW="$(larp_collect_pv_paths \
   "$GAME_DIR" \
   "$LARP_LINUX_DATA" \
   "$LARP_LINUX_CACHE" \
-  "$WINEPREFIX" \
-  "$LARP_LINUX_DLSS_DIR" \
-  "${dlss_symlinks[@]}")"
+  "$WINEPREFIX")"
 if [[ -n "$PV_RW" ]]; then
   export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
 fi
@@ -304,14 +276,12 @@ PRESSURE_VESSEL_FILESYSTEMS_RW=${PRESSURE_VESSEL_FILESYSTEMS_RW:-}
 LARP_CACHE_DIR:               $LARP_CACHE_DIR
 LARP_DATA_DIR:                $LARP_DATA_DIR
 LARP_SHADER_REPLACE:          ${LARP_SHADER_REPLACE:-}
-LARP_DLSS_PATH:               ${LARP_DLSS_PATH:-}
 LARP_UPSCALER:                ${LARP_UPSCALER:-}
 LARP_UPSCALER_SCALE:          ${LARP_UPSCALER_SCALE:-}
 LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
 LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR:-}
-LARP_REFLEX:                  ${LARP_REFLEX:-}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
-LARP_PRELOAD_THREADS:         $LARP_PRELOAD_THREADS
+LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}
 LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
 LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN

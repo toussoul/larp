@@ -17,8 +17,6 @@
 
 mod submitzones;
 pub mod framewaits;
-#[cfg(feature = "aftermath")]
-mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
@@ -52,7 +50,6 @@ pub mod dlss;
 pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
-pub mod slfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
@@ -81,7 +78,6 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
-pub mod nvapi;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
@@ -94,7 +90,6 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
-pub mod reflex;
 pub mod regions;
 pub mod resource;
 pub mod root;
