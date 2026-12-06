@@ -145,7 +145,7 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&self.container, false, crate::livequads::takes(self.stage, &self.hash));
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -277,7 +277,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, true, crate::livequads::takes(self.stage, &self.hash));
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -398,7 +398,9 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+///
+/// `leave_at_kills`: the program is one `LARP_NO_LIVE_QUADS` takes (`crate::livequads`).
+fn translate(container: &[u8], quad_masked: bool, leave_at_kills: bool) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -407,7 +409,9 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
+    let host = if leave_at_kills {
+        crate::livequads::host_shader(container, quad_masked)?
+    } else if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
     } else {
         crate::shader_cache::host_shader(container)?
