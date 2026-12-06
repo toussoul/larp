@@ -245,10 +245,13 @@ case "$GPU_VENDOR" in
       export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
       # FSR's ML frame generation (4.0) where this Proton offers it, as DLSS
       # frame generation is on by default where nvngx_dlssg.dll is. Without
-      # it only FSR 3.1's would run: left off.
-      if larp_proton_has_fsr4 "$PROTON_DIR"; then
-        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
-        export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-fsr}"
+      # it only FSR 3.1's would run: left off. Given as the settings file's
+      # value, so the F10 menu can still change it (off, or MVFG up to 4x);
+      # LARP_FRAME_GENERATION / LARP_FRAME_GENERATOR still win when set.
+      if larp_proton_has_fsr4 "$PROTON_DIR" && [[ -z "${LARP_FRAME_GENERATION:-}${LARP_FRAME_GENERATOR:-}" ]]; then
+        if ! { larp_settings_default frame_generation 2x && larp_settings_default frame_generator fsr; }; then
+          export LARP_FRAME_GENERATION=2x LARP_FRAME_GENERATOR=fsr
+        fi
       fi
     fi
     ;;
