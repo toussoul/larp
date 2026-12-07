@@ -11,7 +11,7 @@
 //! This is that choice made here instead of in the translator: the translation cache's key
 //! holds the translator's whole source (`crate::shader_cache`), so a change there has every
 //! shader translated again at the next start. The programs taken are translated at each
-//! start instead, outside the cache (three by default). Their host pipelines are named by
+//! start instead, outside the cache (five by default). Their host pipelines are named by
 //! the translated code (`crate::pipeline::blobs`), so only those are compiled again.
 //!
 //! Not set: [`DEFAULT`] on an AMD host, none on another. `0`, `off`, `none`: none. `1`, `on`,
@@ -23,8 +23,10 @@ use std::sync::OnceLock;
 use larp_shader::emit::HostShader;
 
 /// The programs device-removed reports name (two from larp's issue 353, one from larp-amd's
-/// issue 119), as larp-amd's default list.
-const DEFAULT: [&str; 3] = ["43fc2af1f70920f1", "59b1ba494f18c894", "c10e7d95d8266d2a"];
+/// issue 119; 35dff73759428365 learned on RX 9000 in larp-amd issues 476 and 479,
+/// b37565055f2f7d3b on RX 7000 in issues 493 and 526: larp-amd a36fdaf), as larp-amd's default list.
+const DEFAULT: [&str; 5] =
+    ["35dff73759428365", "43fc2af1f70920f1", "59b1ba494f18c894", "b37565055f2f7d3b", "c10e7d95d8266d2a"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Asked {
