@@ -1980,6 +1980,36 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`), for the forms only
+/// AMD cards need ([`heap_first_lane`]).
+pub fn set_host_amd(on: bool) {
+    HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a heap index that is not marked non-uniform is read as one value for the wave
+/// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]), in
+/// pixel programs: on by default on an AMD host, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
+///
+/// From iceboerg00/larp-amd (b5dd532, on every AMD host there): with an index loaded per lane
+/// inside a pixel program's divergent code (the quad's live lanes), an AMD card makes a wrong
+/// address for the handle and faults outside every resource although the index is clamped.
+/// Seen here on an RX 9070 XT under RADV: page faults at addresses no resource ever had, at
+/// one place in the world, gone (with a black picture) when the pixel programs
+/// 35dff73759428365 and b37565055f2f7d3b had their killed lanes leave at the kill. An index
+/// without the non-uniform mark is the same in every lane by D3D12's rules, so this changes
+/// no result where the rules hold.
+pub fn heap_first_lane() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
