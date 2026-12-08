@@ -437,28 +437,81 @@ fn rule_of(h: u64) -> Option<Rule> {
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
+fn scoped_digest(cell: &'static std::sync::OnceLock<[u8; 32]>, text: &'static str) -> &'static [u8; 32] {
+    cell.get_or_init(|| *blake3::hash(text.as_bytes()).as_bytes())
+}
+
+fn scoped_rayquery_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_RAYQUERY)
+}
+
+fn scoped_alike_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_ALIKE)
+}
+
+fn scoped_own_bits_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_OWN_BITS)
+}
+
+pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bool) -> bool {
+    host_wave32
+        && program.wave64
+        && matches!(
+            program.io,
+            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32
+        )
+}
+
 /// The rules by hash that apply to the program in `container`, as one digest of their values
-/// (not of their source text, so that a comment or the order of a table's entries changes
-/// nothing): what each lookup above gives for it, the same lookups [`super::translate`]
-/// consults, and the [`super::sites`] entry ([`super::sites::feed`]), each in a canonical
-/// encoding behind a tag of its own; [`NO_RULES`] when none applies. The shader cache keys
-/// each translation on it (`larp-gpu` `shader_cache`), and the tables' data files
-/// (`by_hash/`, `sites/`) are not among the translator's sources ([`crate::sources`]): an
-/// entry edited, added or removed changes the key of the programs it applies to and of no
-/// other. What an entry's fields mean is this file's and the lowering's code, which are.
+/// (tags 1–7, so that a comment or the order of a table's entries changes nothing) and,
+/// when a gated optional subsystem applies (`rayquery.rs` for listed `sites` entries, `alike.rs`
+/// for `ALIKE`, or `own_bits.rs` on wave64 CS > 32 threads targeting wave32 hosts), the BLAKE3
+/// digest of that subsystem's source (tags 11–13): what each lookup above gives for it, the
+/// same lookups [`super::translate`] consults, and the [`super::sites`] entry
+/// ([`super::sites::feed`]), each behind a tag of its own; [`NO_RULES`] when none applies.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
     let h = hash(&c);
+    let program = super::translated_program(&c).ok();
+    let r = rules(&c);
+    rules_digest(
+        h,
+        program.as_ref(),
+        r,
+        super::host_uses_wave32(),
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn rules_digest(
+    h: u64,
+    program: Option<&crate::native::NativeProgram>,
+    r: Rules,
+    host_wave32: bool,
+    #[cfg(test)] mut tags: Option<&mut Vec<u64>>,
+) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
+    macro_rules! push_tag {
+        ($tag:expr) => {{
+            f.u64($tag);
+            #[cfg(test)]
+            if let Some(log) = tags.as_deref_mut() {
+                log.push($tag);
+            }
+        }};
+    }
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
+    for rule in program.into_iter().flat_map(|p| code_rules(&p.code)) {
         let Code { len, fnv, from, to, words, every_host } = rule;
-        f.u64(1);
+        push_tag!(1);
         f.usize(*len);
         f.u64(*fnv);
         f.usize(*from);
@@ -468,10 +521,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // [`TABLE`], by the code's key
-    let r = rules(&c);
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
-        f.u64(2);
+        push_tag!(2);
         f.bool(swizzle_exec);
         f.list(unread, |f, u| {
             let Unread { join, from, regs } = u;
@@ -483,7 +535,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // [`WHOLE`]
     if let Some(rule) = rule_of(h) {
-        f.u64(3);
+        push_tag!(3);
         f.u64(match rule {
             Rule::WaveWide => 0,
             Rule::LanePairs => 1,
@@ -498,7 +550,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
             l;
-        f.u64(4);
+        push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
         }
@@ -514,15 +566,33 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     if idle_lds_reads_of(h) {
-        f.u64(5);
+        push_tag!(5);
         any = true;
     }
     if stripped_gone_of(h) {
-        f.u64(6);
+        push_tag!(6);
         any = true;
     }
-    // (tag 7)
-    any |= super::sites::feed(h, &mut f);
+    // (tag 7 + tag 11 for scoped `emit/rayquery.rs`)
+    if super::sites::feed(h, &mut f) {
+        #[cfg(test)]
+        if let Some(log) = tags.as_deref_mut() {
+            log.push(7);
+        }
+        push_tag!(11);
+        f.bytes(scoped_rayquery_digest());
+        any = true;
+    }
+    if l.alike {
+        push_tag!(12);
+        f.bytes(scoped_alike_digest());
+        any = true;
+    }
+    if program.is_some_and(|p| tag13_gate(p, host_wave32)) {
+        push_tag!(13);
+        f.bytes(scoped_own_bits_digest());
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -570,5 +640,10 @@ impl Feed {
         for item in items {
             each(self, item);
         }
+    }
+
+    pub(super) fn bytes(&mut self, v: &[u8]) {
+        self.usize(v.len());
+        self.0.update(v);
     }
 }
