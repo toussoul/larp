@@ -114,12 +114,19 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];
         in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        // (`how` 8 added: the pool has more heaps than before the piece was taken, so a heap was
+        // made, by this call or by one beside it: memory at an address the card has not had.)
+        D3D12MA::Statistics before = {};
+        in.CustomPool->GetStatistics(&before);
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
             in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }
+        D3D12MA::Statistics after = {};
+        in.CustomPool->GetStatistics(&after);
+        if (after.BlockCount > before.BlockCount) *how |= 8;
     }
     if (FAILED(hr)) return hr;
     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));

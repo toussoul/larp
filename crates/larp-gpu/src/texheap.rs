@@ -147,6 +147,11 @@ pub(crate) fn texture(
         });
         return None;
     }
+    // A heap was made for it (the pool grew, or it has a heap of its own): memory at an address the
+    // card has not had (`crate::host::born`).
+    if how & 8 != 0 || how & 3 == 2 {
+        crate::host::born(crate::host::BORN_TEXTURE_HEAP);
+    }
     match how & 3 {
         1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),

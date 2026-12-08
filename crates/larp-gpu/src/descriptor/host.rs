@@ -1936,6 +1936,7 @@ impl HostHeap {
                 n::clear();
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
+            crate::host::settle_young();
             // With the bytes a raw buffer view begins early by.
             let kept = if later {
                 None
