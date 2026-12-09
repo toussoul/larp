@@ -4041,6 +4041,7 @@ pub(crate) fn settle_young() {
             committed_textures = c(BORN_TEXTURE),
             committed_buffers = c(BORN_BUFFER),
             objects_in_heaps = crate::texheap::OBJECTS_PLACED.load(Ordering::Relaxed),
+            objects_committed = crate::texheap::OBJECTS_COMMITTED.load(Ordering::Relaxed),
             "host: waits for the submissions in the air before a slot was written after host memory was made"
         );
     }

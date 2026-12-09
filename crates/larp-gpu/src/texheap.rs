@@ -170,8 +170,13 @@ pub(crate) fn texture(
 /// its own is memory at an address the card has not had, which a title slot
 /// then waits for (`crate::host::born`), and the title makes them by the
 /// thousand a minute while it streams (a heist or a drive: 30,000 in ten
-/// minutes, waits 40% of the time). `None`, said once, if the allocator or
-/// the host refuses it: the caller makes it committed then.
+/// minutes, waits 40% of the time). A heap is made for it only while the
+/// budget allows (`crate::cardmem::may_grow`); past it, one the heaps have
+/// no room for, and one larger than a heap, is `None`: a heap that stays
+/// keeps its memory once the texture is gone, and the heaps had the card's
+/// memory over its budget in 35 minutes of a heist. `None` too, said once,
+/// if the allocator or the host refuses it. The caller makes it committed
+/// then, and its memory goes back with it.
 pub(crate) fn texture_in_layout(
     host: &crate::host::Host,
     device10: &windows::Win32::Graphics::Direct3D12::ID3D12Device10,
@@ -202,6 +207,12 @@ pub(crate) fn texture_in_layout(
         )
     };
     if made.is_err() || texture.is_null() {
+        OBJECTS_COMMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Past the budget with no room in the heaps, or larger than a heap:
+        // no heap made for it, as asked.
+        if made == windows::Win32::Foundation::E_OUTOFMEMORY {
+            return None;
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -220,6 +231,10 @@ pub(crate) fn texture_in_layout(
 
 /// Title texture objects placed in heaps ([`texture_in_layout`]).
 pub(crate) static OBJECTS_PLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Title texture objects [`texture_in_layout`] left to be committed: no room
+/// in the heaps past the budget, larger than a heap, or refused.
+pub(crate) static OBJECTS_COMMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether a title's texture objects are placed in heaps
 /// ([`texture_in_layout`]): `LARP_OBJECT_HEAPS`, on unless 0.

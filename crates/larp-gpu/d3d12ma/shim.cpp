@@ -111,6 +111,11 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
+    // A title's texture object (`in_layout`) is placed only in room the heaps have, or in a heap made
+    // while the budget allows: one larger than a heap, or for which no heap has room past the budget,
+    // is committed by the caller, and its memory goes back with it. A heap that stays for it would
+    // keep its memory once the texture is gone (a heist: the card's memory over its budget in 35 min).
+    if (in_layout && info->SizeInBytes > heaps->block) return E_OUTOFMEMORY;
     if (info->SizeInBytes > heaps->block) {
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
@@ -127,7 +132,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         D3D12MA::Statistics before = {};
         in.CustomPool->GetStatistics(&before);
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-        if (FAILED(hr) && !grow) {
+        if (FAILED(hr) && !grow && !in_layout) {
             in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
