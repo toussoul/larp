@@ -2451,6 +2451,23 @@ fn host_texture(
                 }
             }
         }
+        // A plain texture (no target, depth or unordered access, which a
+        // placed texture would have to have cleared or discarded first; one
+        // sample; no castable formats) in a piece of a heap that stays
+        // (`crate::texheap`): committed, each is new memory the title's slots
+        // then wait for (`crate::host::born`).
+        if casts.is_empty()
+            && d.flags & (TARGET | DEPTH | UNORDERED) == 0
+            && d.sample_count <= 1
+            && crate::texheap::objects_in_heaps()
+        {
+            let _zone = larp_tracy::zone!("host texture: placed in a heap in a layout");
+            let clear = clear_value.as_ref().map_or(std::ptr::null(), |v| std::ptr::from_ref(v).cast());
+            if let Some(t) = crate::texheap::texture_in_layout(host, device, &raw const plain, state as i32, clear) {
+                pooled.set(true);
+                return Ok(Some(t));
+            }
+        }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
@@ -2487,7 +2504,8 @@ fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
-            // (One placed in the alias pool's heap is counted with the heap.)
+            // (One placed in the alias pool's heap, or in a heap of
+            // `crate::texheap`'s, is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
             }

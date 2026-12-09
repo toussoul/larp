@@ -57,6 +57,19 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_texture_in_layout(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        device10: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        layout: i32,
+        clear: *const c_void,
+        grow: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+        saved: *mut u64,
+    ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
@@ -147,6 +160,84 @@ pub(crate) fn texture(
         });
         return None;
     }
+    // SAFETY: a texture the call made and handed us.
+    Some(unsafe { placed(texture, bytes, how, saved) })
+}
+
+/// A host texture for a title's texture object, of `desc` (the host's
+/// layout) made in host layout `layout` with `clear` (may be null), placed
+/// in a piece of a heap as [`texture`] places one: a committed texture of
+/// its own is memory at an address the card has not had, which a title slot
+/// then waits for (`crate::host::born`), and the title makes them by the
+/// thousand a minute while it streams (a heist or a drive: 30,000 in ten
+/// minutes, waits 40% of the time). `None`, said once, if the allocator or
+/// the host refuses it: the caller makes it committed then.
+pub(crate) fn texture_in_layout(
+    host: &crate::host::Host,
+    device10: &windows::Win32::Graphics::Direct3D12::ID3D12Device10,
+    desc: *const D3D12_RESOURCE_DESC,
+    layout: i32,
+    clear: *const c_void,
+) -> Option<ID3D12Resource> {
+    let allocator = allocator(host)?;
+    let mut texture = std::ptr::null_mut();
+    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    let grow = crate::cardmem::may_grow(BLOCK);
+    // SAFETY: the allocator and the device are live, `device10` is the same
+    // device; `desc` and `clear` (or null) are whole values the caller holds;
+    // the out pointers are ours.
+    let made = unsafe {
+        larp_d3d12ma_texture_in_layout(
+            allocator.0,
+            host.device.as_raw(),
+            device10.as_raw(),
+            desc,
+            layout,
+            clear,
+            grow.into(),
+            &mut texture,
+            &mut bytes,
+            &mut how,
+            &mut saved,
+        )
+    };
+    if made.is_err() || texture.is_null() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                error = %windows::core::Error::from(made),
+                bytes,
+                "texture objects in heaps: a title's texture could not be placed in a heap: committed instead (said \
+                 once)"
+            );
+        });
+        return None;
+    }
+    OBJECTS_PLACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: a texture the call made and handed us.
+    Some(unsafe { placed(texture, bytes, how, saved) })
+}
+
+/// Title texture objects placed in heaps ([`texture_in_layout`]).
+pub(crate) static OBJECTS_PLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a title's texture objects are placed in heaps
+/// ([`texture_in_layout`]): `LARP_OBJECT_HEAPS`, on unless 0.
+pub(crate) fn objects_in_heaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_OBJECT_HEAPS").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "texture objects in heaps: a title's plain textures are placed in heaps that stay, not committed (LARP_OBJECT_HEAPS)");
+        on
+    })
+}
+
+/// The accounting of a texture placed in a heap: `how`, `bytes` and
+/// `saved` as `larp_d3d12ma_texture` gives them.
+///
+/// # Safety
+/// `texture` is a reference to a live texture the caller owns.
+unsafe fn placed(texture: *mut c_void, bytes: u64, how: u32, saved: u64) -> ID3D12Resource {
     // A heap was made for it (the pool grew, or it has a heap of its own): memory at an address the
     // card has not had (`crate::host::born`).
     if how & 8 != 0 || how & 3 == 2 {
@@ -163,8 +254,8 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     crate::made::at("texture placed in a heap", bytes);
-    // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    // SAFETY: a reference the caller owns (the function's contract).
+    unsafe { ID3D12Resource::from_raw(texture) }
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken

@@ -95,9 +95,17 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4.
+// With `in_layout` (an `ID3D12Device10`), the texture is made in that layout instead of `state`
+// (`CreatePlacedResource2`, as a title's texture is: its barriers name layouts), with `clear`.
+struct InLayout {
+    ID3D12Device10* device;
+    D3D12_BARRIER_LAYOUT layout;
+    const D3D12_CLEAR_VALUE* clear;
+};
+
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how) {
+                     ID3D12Resource** texture, UINT32* how, const InLayout* in_layout = nullptr) {
     *texture = nullptr;
     *how = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
@@ -129,7 +137,23 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         if (after.BlockCount > before.BlockCount) *how |= 8;
     }
     if (FAILED(hr)) return hr;
-    hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+    if (in_layout) {
+        D3D12_RESOURCE_DESC1 desc1 = {};
+        desc1.Dimension = desc->Dimension;
+        desc1.Alignment = desc->Alignment;
+        desc1.Width = desc->Width;
+        desc1.Height = desc->Height;
+        desc1.DepthOrArraySize = desc->DepthOrArraySize;
+        desc1.MipLevels = desc->MipLevels;
+        desc1.Format = desc->Format;
+        desc1.SampleDesc = desc->SampleDesc;
+        desc1.Layout = desc->Layout;
+        desc1.Flags = desc->Flags;
+        hr = in_layout->device->CreatePlacedResource2(piece->GetHeap(), piece->GetOffset(), &desc1, in_layout->layout,
+                                                      in_layout->clear, 0, nullptr, IID_PPV_ARGS(texture));
+    } else {
+        hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+    }
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
     // The texture holds the piece now; where it does not, this gives the piece back.
     piece->Release();
@@ -146,9 +170,9 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
 // device said it places on 4 KiB and then does not is placed at the default alignment.
-extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
-                                           D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
-                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+static HRESULT texture_with(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                            D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture, UINT64* bytes,
+                            UINT32* how, UINT64* saved, const InLayout* in_layout) {
     *texture = nullptr;
     *how = 0;
     *saved = 0;
@@ -158,7 +182,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(device, &desc, &info)) {
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how, in_layout))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;
@@ -166,7 +190,24 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
         desc.Alignment = 0;
     }
     *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+    return place(heaps, device, &desc, &whole, false, state, grow, texture, how, in_layout);
+}
+
+extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                                           D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
+                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+    return texture_with(heaps, device, asked, state, grow, texture, bytes, how, saved, nullptr);
+}
+
+// `larp_d3d12ma_texture` for a title's texture: made in `layout` (and with `clear`, which may be
+// null) through `device10`, the same device as `ID3D12Device10`.
+extern "C" HRESULT larp_d3d12ma_texture_in_layout(Heaps* heaps, ID3D12Device* device, ID3D12Device10* device10,
+                                                     const D3D12_RESOURCE_DESC* asked, D3D12_BARRIER_LAYOUT layout,
+                                                     const D3D12_CLEAR_VALUE* clear, BOOL grow,
+                                                     ID3D12Resource** texture, UINT64* bytes, UINT32* how,
+                                                     UINT64* saved) {
+    const InLayout in_layout = { device10, layout, clear };
+    return texture_with(heaps, device, asked, D3D12_RESOURCE_STATE_COMMON, grow, texture, bytes, how, saved, &in_layout);
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
