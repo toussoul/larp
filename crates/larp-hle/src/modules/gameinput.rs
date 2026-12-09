@@ -1652,10 +1652,48 @@ mod host {
         }
     }
 
+    /// `LARP_INPUT_LOG=1`: a line each time the keys held or the focus change (at most ten a
+    /// second): whether the foreground window is ours, which process has it, and the keys
+    /// `GetAsyncKeyState` says are down, asked whatever the focus. Says whether keys reach the
+    /// layer at all (a remote desktop, a window that does not have the focus).
+    fn input_log(focused: bool) {
+        use std::sync::Mutex;
+        use std::sync::OnceLock;
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("LARP_INPUT_LOG").is_ok_and(|v| v.trim() == "1")) {
+            return;
+        }
+        static LAST: Mutex<Option<(bool, Vec<u8>, Instant)>> = Mutex::new(None);
+        // SAFETY: plain queries.
+        let held: Vec<u8> = (0x08..=0xFE_u8).filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0).collect();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((f, h, at)) = last.as_ref()
+            && (*f == focused && *h == held || at.elapsed() < std::time::Duration::from_millis(100))
+        {
+            return;
+        }
+        let mut process = 0;
+        // SAFETY: plain queries; a null window gives process 0.
+        let window = unsafe { GetForegroundWindow() };
+        unsafe { GetWindowThreadProcessId(window, &mut process) };
+        let held_hex: Vec<String> = held.iter().map(|vk| format!("{vk:#04x}")).collect();
+        tracing::info!(
+            focused,
+            foreground_window = ?window,
+            foreground_process = process,
+            our_process = unsafe { GetCurrentProcessId() },
+            keys_down = %held_hex.join(" "),
+            "input: keys and focus"
+        );
+        *last = Some((focused, held, Instant::now()));
+    }
+
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
         let mut down = Vec::new();
-        if focused() {
+        let focus = focused();
+        input_log(focus);
+        if focus {
             // Left/right modifier keys only, as devices report them; no
             // mouse buttons (below 0x08).
             let held: Vec<u8> = (0x08..=0xFE_u8)

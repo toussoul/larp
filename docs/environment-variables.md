@@ -19,6 +19,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|
+| `LARP_INPUT_LOG` | `0`, `1` | `0` | A log line each time the keys held or the focus change: whether the game window has the focus and which keys Windows says are down (to find where keys are lost, e.g. over a remote desktop). |
 | `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
 | `LARP_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |
 | `LARP_MOUSE_INVERT_Y` | `0`, `1` | `0` | Inverts vertical mouse look when `1`. |
