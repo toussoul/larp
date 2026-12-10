@@ -13643,6 +13643,17 @@ impl Meter {
             if let Some(groups) = host().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
+            if let Some([heaps, taken]) = crate::texheap::bytes() {
+                tracing::info!(
+                    "  texture heaps: {} MB, of which {} MB taken by textures ({} MB free in them); title texture \
+                     objects placed {}, committed {}",
+                    heaps >> 20,
+                    taken >> 20,
+                    heaps.saturating_sub(taken) >> 20,
+                    crate::texheap::OBJECTS_PLACED.load(Ordering::Relaxed),
+                    crate::texheap::OBJECTS_COMMITTED.load(Ordering::Relaxed),
+                );
+            }
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

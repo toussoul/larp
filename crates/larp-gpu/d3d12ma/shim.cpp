@@ -101,6 +101,9 @@ struct InLayout {
     ID3D12Device10* device;
     D3D12_BARRIER_LAYOUT layout;
     const D3D12_CLEAR_VALUE* clear;
+    // The most a texture object takes to be placed: a large one gone leaves a hole the small ones
+    // do not fill, and the heaps then hold memory no texture has.
+    UINT64 most;
 };
 
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
@@ -115,7 +118,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     // while the budget allows: one larger than a heap, or for which no heap has room past the budget,
     // is committed by the caller, and its memory goes back with it. A heap that stays for it would
     // keep its memory once the texture is gone (a heist: the card's memory over its budget in 35 min).
-    if (in_layout && info->SizeInBytes > heaps->block) return E_OUTOFMEMORY;
+    if (in_layout && info->SizeInBytes > (in_layout->most < heaps->block ? in_layout->most : heaps->block))
+        return E_OUTOFMEMORY;
     if (info->SizeInBytes > heaps->block) {
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
@@ -208,10 +212,10 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
 // null) through `device10`, the same device as `ID3D12Device10`.
 extern "C" HRESULT larp_d3d12ma_texture_in_layout(Heaps* heaps, ID3D12Device* device, ID3D12Device10* device10,
                                                      const D3D12_RESOURCE_DESC* asked, D3D12_BARRIER_LAYOUT layout,
-                                                     const D3D12_CLEAR_VALUE* clear, BOOL grow,
+                                                     const D3D12_CLEAR_VALUE* clear, UINT64 most, BOOL grow,
                                                      ID3D12Resource** texture, UINT64* bytes, UINT32* how,
                                                      UINT64* saved) {
-    const InLayout in_layout = { device10, layout, clear };
+    const InLayout in_layout = { device10, layout, clear, most };
     return texture_with(heaps, device, asked, D3D12_RESOURCE_STATE_COMMON, grow, texture, bytes, how, saved, &in_layout);
 }
 

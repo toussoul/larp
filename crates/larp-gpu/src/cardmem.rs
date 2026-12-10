@@ -233,6 +233,18 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+/// Whether a heap of `bytes` may be made for a title's texture object
+/// (`crate::texheap::texture_in_layout`): with it the card's use stays
+/// under four fifths of the budget. Such a heap stays once its textures
+/// are gone, and its free space is for textures only: the rest of the
+/// title's memory (targets, buffers, the textures committed) needs the
+/// fifth left. With no figures, it may.
+pub(crate) fn may_grow_objects(bytes: u64) -> bool {
+    let (Some(f), at_look) = look() else { return true };
+    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
+    f.used + grown + bytes <= f.budget / 5 * 4
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
 /// under four fifths of the budget. Copies are made as the world loads,

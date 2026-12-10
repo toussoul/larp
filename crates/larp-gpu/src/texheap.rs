@@ -64,6 +64,7 @@ unsafe extern "C" {
         desc: *const D3D12_RESOURCE_DESC,
         layout: i32,
         clear: *const c_void,
+        most: u64,
         grow: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
@@ -171,8 +172,9 @@ pub(crate) fn texture(
 /// then waits for (`crate::host::born`), and the title makes them by the
 /// thousand a minute while it streams (a heist or a drive: 30,000 in ten
 /// minutes, waits 40% of the time). A heap is made for it only while the
-/// budget allows (`crate::cardmem::may_grow`); past it, one the heaps have
-/// no room for, and one larger than a heap, is `None`: a heap that stays
+/// card's use is under four fifths of its budget
+/// (`crate::cardmem::may_grow_objects`); past it, one the heaps have no room
+/// for, and one larger than [`OBJECT_MOST`], is `None`: a heap that stays
 /// keeps its memory once the texture is gone, and the heaps had the card's
 /// memory over its budget in 35 minutes of a heist. `None` too, said once,
 /// if the allocator or the host refuses it. The caller makes it committed
@@ -187,7 +189,7 @@ pub(crate) fn texture_in_layout(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow_objects(BLOCK);
     // SAFETY: the allocator and the device are live, `device10` is the same
     // device; `desc` and `clear` (or null) are whole values the caller holds;
     // the out pointers are ours.
@@ -199,6 +201,7 @@ pub(crate) fn texture_in_layout(
             desc,
             layout,
             clear,
+            OBJECT_MOST,
             grow.into(),
             &mut texture,
             &mut bytes,
@@ -228,6 +231,13 @@ pub(crate) fn texture_in_layout(
     // SAFETY: a texture the call made and handed us.
     Some(unsafe { placed(texture, bytes, how, saved) })
 }
+
+/// The most a title's texture object takes to be placed in a heap
+/// ([`texture_in_layout`]): the title makes small ones by the thousand a
+/// minute, and those are the waits; a large one gone leaves a hole the
+/// small ones do not fill, and the heaps then hold memory no texture has
+/// (a heist: the card's memory over its budget). A larger one is committed.
+const OBJECT_MOST: u64 = 1 << 20;
 
 /// Title texture objects placed in heaps ([`texture_in_layout`]).
 pub(crate) static OBJECTS_PLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
