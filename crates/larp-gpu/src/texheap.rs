@@ -82,8 +82,11 @@ pub(crate) const BLOCK: u64 = 64 << 20;
 /// The heap size of the title's texture objects' allocator
 /// ([`texture_in_layout`]), apart from the streamed textures': a heap goes
 /// back to the system only once empty, and a small heap empties sooner.
-/// With heaps of 64 MB they held 0.4 to 0.9 GB free in a heist.
-pub(crate) const OBJECT_BLOCK: u64 = 16 << 20;
+/// The objects are small and short-lived: in 90 minutes of a heist and
+/// drives, 322,000 of them never held more than two heaps of 16 MB. One of
+/// 32 MB holds them with fewer heaps made, each a wait
+/// (`crate::host::born`).
+pub(crate) const OBJECT_BLOCK: u64 = 32 << 20;
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
