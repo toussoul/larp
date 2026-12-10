@@ -79,6 +79,12 @@ unsafe extern "C" {
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
 
+/// The heap size of the title's texture objects' allocator
+/// ([`texture_in_layout`]), apart from the streamed textures': a heap goes
+/// back to the system only once empty, and a small heap empties sooner.
+/// With heaps of 64 MB they held 0.4 to 0.9 GB free in a heist.
+pub(crate) const OBJECT_BLOCK: u64 = 16 << 20;
+
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
@@ -89,8 +95,24 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
+/// The title's texture objects' allocator, of heaps of [`OBJECT_BLOCK`].
+static OBJECT_ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
-    ALLOCATOR
+    made(&ALLOCATOR, host, BLOCK, "placed textures: host textures cut from D3D12 Memory Allocator's heaps")
+}
+
+fn object_allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+    made(&OBJECT_ALLOCATOR, host, OBJECT_BLOCK, "texture objects in heaps: cut from D3D12 Memory Allocator's heaps")
+}
+
+fn made(
+    cell: &'static OnceLock<Option<Allocator>>,
+    host: &crate::host::Host,
+    block: u64,
+    what: &'static str,
+) -> Option<&'static Allocator> {
+    cell
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
@@ -99,21 +121,20 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
             match made {
                 Ok(allocator) => {
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        "{what} of {} MB in the layer's pools, a heap made while the card's budget allows",
+                        block >> 20
                     );
                     Some(allocator)
                 }
                 Err(e) => {
-                    tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
+                    tracing::error!(error = %e, "{what}: no allocator: none is made");
                     None
                 }
             }
@@ -186,10 +207,10 @@ pub(crate) fn texture_in_layout(
     layout: i32,
     clear: *const c_void,
 ) -> Option<ID3D12Resource> {
-    let allocator = allocator(host)?;
+    let allocator = object_allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow_objects(BLOCK);
+    let grow = crate::cardmem::may_grow_objects(OBJECT_BLOCK);
     // SAFETY: the allocator and the device are live, `device10` is the same
     // device; `desc` and `clear` (or null) are whole values the caller holds;
     // the out pointers are ours.
@@ -289,8 +310,30 @@ unsafe fn placed(texture: *mut c_void, bytes: u64, how: u32, saved: u64) -> ID3D
 /// itself goes back to the system only when it is empty, so letting
 /// textures go lowers the second figure and, as a rule, not the card's
 /// memory in use.
+/// Both allocators': the streamed textures' and the texture objects'.
 pub(crate) fn bytes() -> Option<[u64; 2]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    match (streamed_bytes(), object_bytes()) {
+        (None, None) => None,
+        (a, b) => {
+            let [a, b] = [a.unwrap_or_default(), b.unwrap_or_default()];
+            Some([a[0] + b[0], a[1] + b[1]])
+        }
+    }
+}
+
+/// [`bytes`] of the streamed textures' heaps alone: the free space they
+/// have is theirs only (`crate::mips` holds it).
+pub(crate) fn streamed_bytes() -> Option<[u64; 2]> {
+    bytes_of(&ALLOCATOR)
+}
+
+/// [`bytes`] of the texture objects' heaps alone.
+pub(crate) fn object_bytes() -> Option<[u64; 2]> {
+    bytes_of(&OBJECT_ALLOCATOR)
+}
+
+fn bytes_of(cell: &OnceLock<Option<Allocator>>) -> Option<[u64; 2]> {
+    let allocator = cell.get()?.as_ref()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };

@@ -1710,7 +1710,7 @@ impl Store {
         if asked == 0 {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        let Some([heaps, taken]) = crate::texheap::streamed_bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };

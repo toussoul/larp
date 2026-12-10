@@ -13644,12 +13644,16 @@ impl Meter {
                 tracing::info!("{}", card_memory_line(groups));
             }
             if let Some([heaps, taken]) = crate::texheap::bytes() {
+                let [objects, objects_taken] = crate::texheap::object_bytes().unwrap_or_default();
                 tracing::info!(
-                    "  texture heaps: {} MB, of which {} MB taken by textures ({} MB free in them); title texture \
-                     objects placed {}, committed {}",
+                    "  texture heaps: {} MB, of which {} MB taken by textures ({} MB free in them); the texture \
+                     objects' heaps of {} MB: {} MB, {} MB free; title texture objects placed {}, committed {}",
                     heaps >> 20,
                     taken >> 20,
                     heaps.saturating_sub(taken) >> 20,
+                    crate::texheap::OBJECT_BLOCK >> 20,
+                    objects >> 20,
+                    objects.saturating_sub(objects_taken) >> 20,
                     crate::texheap::OBJECTS_PLACED.load(Ordering::Relaxed),
                     crate::texheap::OBJECTS_COMMITTED.load(Ordering::Relaxed),
                 );
