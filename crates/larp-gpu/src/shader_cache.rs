@@ -73,6 +73,12 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // (Lane pairing has waves of 64 made on waves of 32: the host's own
+        // width decides more, `host_waves_of_64`, and with it the load forms
+        // of larpcity/larp#1396, `load_forms`, which `LARP_SHADER_LOADS=0`
+        // turns off: that switch is also among `SWITCHES` below.)
+        hash.update(&[u8::from(larp_shader::emit::host_waves_of_64())]);
+        hash.update(&[u8::from(larp_shader::emit::load_forms())]);
         // And whether pixel programs read their heap indices as one value for the wave (an
         // AMD host's default, `larp_shader::emit::heap_first_lane`).
         hash.update(&[u8::from(larp_shader::emit::heap_first_lane())]);
