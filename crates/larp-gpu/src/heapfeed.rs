@@ -284,6 +284,24 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// The bytes of the copies queued since they last went to the copy queue.
+static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Queued bytes from which an announcement sends them to the copy queue at
+/// once, ahead of the next submission (`crate::host::heap_early`). A frame
+/// announces some 20-25 MB: sent only with the next submission, a frame's
+/// last batch made the graphics queue wait for the copy queue (upstream
+/// measured about 5 ms a frame of 44 on a 6 GB card; here the graphics
+/// queue waited 11-17 ms a frame of 43 for it). Sent as they come, the
+/// copy queue moves them while the title still records and the graphics
+/// queue still runs the frame before.
+pub(crate) const EARLY_BYTES: u64 = 512 << 10;
+
+/// Whether the queued copies are [`EARLY_BYTES`] or more.
+fn early_due(queued: u64) -> bool {
+    queued >= EARLY_BYTES
+}
+
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
@@ -348,11 +366,13 @@ impl Feed {
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
             self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
         self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -555,7 +575,14 @@ pub fn written(address: usize, len: usize, event: Event) {
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        let Some((want, a)) = wanted else {
+            // Enough waits: to the copy queue now, ahead of the next
+            // submission (with the feed's lock let go: the send takes it).
+            if early_due(QUEUED_BYTES.load(Ordering::Relaxed)) {
+                crate::host::heap_early();
+            }
+            return;
+        };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
@@ -1618,6 +1645,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
@@ -1642,6 +1670,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
@@ -1673,5 +1702,21 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_copies_go_early_from_the_threshold_on_and_not_before() {
+        // Small batches wait for the next submission; a frame's 20-25 MB
+        // goes in many early sends.
+        assert!(!early_due(0));
+        assert!(!early_due(EARLY_BYTES - 1));
+        assert!(early_due(EARLY_BYTES));
+        assert!((64 << 10..=4 << 20).contains(&EARLY_BYTES));
+        assert!(20_000_000 / EARLY_BYTES >= 8);
     }
 }

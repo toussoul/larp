@@ -609,7 +609,8 @@ pub(crate) fn copy_line(frames: f64) {
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; sends made early, \
+         before a submission, {:.1}",
         h.0,
         h.1,
         o.0,
@@ -622,6 +623,7 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(EARLY_SENDS.swap(0, Ordering::Relaxed)),
     );
 }
 
@@ -1931,6 +1933,101 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
+}
+
+/// The host GPU if it has been created already (never creates it).
+pub(crate) fn host_if_ready() -> Option<&'static Host> {
+    HOST.get().and_then(Option::as_ref)
+}
+
+/// What copies sent early read and write ([`heap_early`]) that no list or
+/// staging arena holds (upload buffers of their own, the copies they go
+/// into), each with the submission whose end lets it go: the next one when
+/// they were sent.
+type EarlyHeld = (u64, Vec<ID3D12Resource>, Vec<std::sync::Arc<crate::shadow::Shadow>>);
+static EARLY_HELD: Mutex<Vec<EarlyHeld>> = Mutex::new(Vec::new());
+
+/// Sends of copies made early ([`heap_early`]) since the copy queue's line.
+static EARLY_SENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lets go of what [`EARLY_HELD`] holds for submissions that have finished.
+fn early_let_go() {
+    let finished = FINISHED.load(Ordering::Acquire);
+    let gone: Vec<EarlyHeld> = {
+        let mut held = EARLY_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_empty() {
+            return;
+        }
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *held).into_iter().partition(|(n, ..)| *n <= finished);
+        *held = kept;
+        gone
+    };
+    // Released with the lock let go.
+    drop(gone);
+}
+
+/// The fed heap's queued copies (`crate::heapfeed`) and the uploads of
+/// taken buffers and buffer objects (`crate::shadow::owned_sends_up`) go
+/// to the copy queue now, ahead of the next host submission rather than
+/// with it: called by an announcement or an upload once enough bytes of
+/// either wait (`crate::heapfeed::EARLY_BYTES`), with neither the feed's
+/// lock nor the uploads' held.
+///
+/// Only where no submission is being prepared: the submission lock is
+/// tried, never waited for (a submission under way takes the copies
+/// itself). So the copies go to the copy queue in the order they would
+/// have, numbered for the next submission, which is the one whose queue
+/// goes behind them ([`Host::behind_copies`]); what they read and write is
+/// held until it has finished, the lists by [`keep_copy`], the staging
+/// pieces by their arenas, buffers of their own and the copies here
+/// ([`EARLY_HELD`]). Readback objects' uploads stay for the submission,
+/// on the graphics queue.
+///
+/// Based on larpcity/larp#5695 (MrHumanRebel).
+pub(crate) fn heap_early() {
+    let Some(host) = host_if_ready() else { return };
+    let Ok(_submitted) = host.submitted.try_lock() else { return };
+    early_let_go();
+    // Under the submission lock: no submission starts meanwhile.
+    let number = STARTED.load(Ordering::Acquire) + 1;
+    let up = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends_up(number) } else { Vec::new() };
+    let heap = if crate::heapfeed::queued() { crate::heapfeed::take_for_send(number) } else { None };
+    let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(up.len() + heap.as_ref().map_or(0, |(q, _)| q.len()));
+    for send in &up {
+        copies.push(CopyRef {
+            class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+            to: &send.copy.buffer,
+            from: &send.upload,
+            offset: send.offset,
+            at: 0,
+            len: send.len,
+        });
+    }
+    if let Some((queued, buffer)) = &heap {
+        for q in queued {
+            copies.push(CopyRef { class: CopyClass::Heap, to: buffer, from: &q.buffer, offset: q.offset, at: q.at, len: q.len });
+        }
+    }
+    if copies.is_empty() {
+        return;
+    }
+    host.copy_send_refs(number, &copies);
+    drop(copies);
+    EARLY_SENDS.fetch_add(1, Ordering::Relaxed);
+    let mut buffers: Vec<ID3D12Resource> = Vec::new();
+    let mut shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(up.len());
+    for send in up {
+        if send.own_buffer() {
+            buffers.push(send.upload);
+        }
+        shadows.push(send.copy);
+    }
+    if let Some((queued, _)) = heap {
+        buffers.extend(queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer));
+    }
+    if !buffers.is_empty() || !shadows.is_empty() {
+        EARLY_HELD.lock().unwrap_or_else(|e| e.into_inner()).push((number, buffers, shadows));
+    }
 }
 
 /// Whether a host device has already been created and reports UMA (never
@@ -10032,6 +10129,9 @@ impl Host {
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        // What copies sent early held for submissions that have finished
+        // ([`heap_early`]).
+        early_let_go();
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission, queue);
         } else {
