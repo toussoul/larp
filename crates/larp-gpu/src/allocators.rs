@@ -16,9 +16,11 @@
 //! the list is opened again (its submission has finished by then), given
 //! back once its flight has landed, or dropped. When the frame has moved on
 //! and every lease is back, the allocator is reset and kept for the next
-//! thread that needs one. The lists the card may still run hold their
-//! leases, and only those: that is what keeps an allocator from being reset
-//! under them, whichever thread recorded, submitted or landed them.
+//! thread that needs one; one that no list was opened on for about five
+//! minutes is released, with the memory it grew to. The lists the card may
+//! still run hold their leases, and only those: that is what keeps an
+//! allocator from being reset under them, whichever thread recorded,
+//! submitted or landed them.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -104,6 +106,41 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
+/// Frames a reset allocator is kept with no list opened on it before it is
+/// released (about five minutes at 60 frames a second). An allocator keeps
+/// the memory its lists grew to (under RADV, each command buffer's own
+/// blocks in the card's memory the processor reads, which no pool of ours
+/// counts): one made for a busy moment (a cut scene, a new area) would hold
+/// it for good.
+const IDLE_FRAMES: u64 = 18_000;
+
+/// The last frame [`trim`] ran in.
+static TRIMMED_IN: AtomicU64 = AtomicU64::new(0);
+
+/// Releases the reset allocators no list was opened on for
+/// [`IDLE_FRAMES`], once a frame. They are taken from the top of
+/// [`FREE`] (the last given back), so those left at its bottom are the
+/// ones the frames no longer need.
+fn trim(frame: u64) {
+    if TRIMMED_IN.swap(frame, Relaxed) == frame {
+        return;
+    }
+    let mut idle = Vec::new();
+    {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        for kept in free.iter_mut() {
+            let (old, young): (Vec<_>, Vec<_>) =
+                std::mem::take(kept).into_iter().partition(|p| lock(p).frame + IDLE_FRAMES < frame);
+            *kept = young;
+            idle.extend(old);
+        }
+    }
+    COUNTS[TRIMMED].fetch_add(idle.len() as u64, Relaxed);
+    // Released out of the lock: nothing else holds them (no thread takes
+    // them, no list is on them).
+    drop(idle);
+}
+
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
@@ -162,6 +199,7 @@ fn open_with<T>(
             if taken.frame != frame {
                 taken.let_go();
                 taken.frame = frame;
+                trim(frame);
             }
             let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
             match found {
@@ -251,11 +289,20 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const TRIMMED: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]); allocators alive; and allocators released unused
+/// ([`trim`]) since the start.
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// For the memory line: allocators alive, of them reset and free, and those
+/// released as unused since the start.
+pub(crate) fn figures() -> [u64; 3] {
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    [COUNTS[ALIVE].load(Relaxed), free as u64, COUNTS[TRIMMED].load(Relaxed)]
+}
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
