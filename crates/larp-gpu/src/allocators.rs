@@ -63,6 +63,9 @@ struct State {
     taken: bool,
     /// The last frame a list was opened on it, for the counts.
     frame: u64,
+    /// Lists opened on it since its reset (each one a command buffer the
+    /// allocator keeps, under vkd3d-proton), for the counts.
+    lists: u32,
 }
 
 impl Drop for Pooled {
@@ -158,6 +161,10 @@ const RENEW_FRAMES: u64 = 18_000;
 /// all made again in one frame.
 const RENEW_SPACING: u64 = 30;
 
+/// Since the last report: the most lists opened on one allocator between
+/// two of its resets.
+static MOST_LISTS: AtomicU64 = AtomicU64::new(0);
+
 /// The last frame an allocator was renewed in.
 static RENEWED_IN: AtomicU64 = AtomicU64::new(0);
 
@@ -181,6 +188,8 @@ fn renewed(pooled: &Pooled) -> bool {
 /// or releases it when it is due for renewal ([`renewed`]).
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
+    let lists = std::mem::take(&mut lock(&pooled).lists);
+    MOST_LISTS.fetch_max(u64::from(lists), Relaxed);
     if renewed(&pooled) {
         return;
     }
@@ -272,6 +281,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     }
     state.recording = true;
     state.leases += 1;
+    state.lists += 1;
     if state.frame != frame {
         state.frame = frame;
         COUNTS[USED].fetch_add(1, Relaxed);
@@ -376,9 +386,11 @@ pub(crate) fn log(frames: f64) {
     );
     #[cfg(not(feature = "diagnostics"))]
     let untouched = "";
-    tracing::debug!(
-        "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+    let most = MOST_LISTS.swap(0, Relaxed);
+    let text = format!(
+        "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator, at most {most} \
+         on one between two resets), {:.1} reset; {} alive, {free} of them reset and free; host lists not sent as \
+         they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
@@ -386,4 +398,9 @@ pub(crate) fn log(frames: f64) {
         COUNTS[ALIVE].load(Relaxed),
         skipped as f64 / frames,
     );
+    if crate::hostmem::memory_log() {
+        tracing::info!("{text}");
+    } else {
+        tracing::debug!("{text}");
+    }
 }

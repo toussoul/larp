@@ -387,7 +387,7 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Whether the account's line is written at info, in a build without the
 /// debug lines (`LARP_MEMORY_LOG=1`): to see which pool, or what no pool
 /// names, grows as the card's use nears its budget in a long run.
-fn memory_log() -> bool {
+pub(crate) fn memory_log() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("LARP_MEMORY_LOG").is_ok_and(|v| v.trim() == "1");
