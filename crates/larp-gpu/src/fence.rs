@@ -74,6 +74,28 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// A reference of the layer's own to a fence, let go when dropped: a queue
+/// call that `crate::submitahead` runs later keeps the title's fence alive
+/// until it has run, whatever the title releases meanwhile.
+pub(crate) struct Kept(usize);
+
+impl Kept {
+    pub(crate) fn new(this: This) -> Kept {
+        object::add_ref(this);
+        Kept(this as usize)
+    }
+
+    pub(crate) fn this(&self) -> This {
+        self.0 as This
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        release(self.0 as This);
+    }
+}
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = larp_tracy::zone_fine!("fence: completed value");
@@ -111,6 +133,10 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             // (`crate::host::late`) the signal may be behind them: settle
             // them without holding `fence.waiters` before blocking.
             if crate::host::late() {
+                // With `LARP_SUBMIT_AHEAD` the submission (or the queue's
+                // signal) may not have been sent yet: everything the title
+                // gave the queues before this call is sent first.
+                crate::submitahead::drain(crate::submitahead::Drain::Fence);
                 crate::host::settle_for_fence();
             }
         });
