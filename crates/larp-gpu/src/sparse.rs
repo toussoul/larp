@@ -549,7 +549,10 @@ pub(crate) fn send(host: &crate::host::Host) {
     // page fault on an RX 9070 XT): the graphics queue goes behind the copies sent so far
     // first. The copy queue only waits for mappings signalled before this, so neither waits
     // for the other. `LARP_TILES_AFTER_COPIES=0` leaves it out.
-    if geometry_any && (!unmaps.is_empty() || !maps.is_empty()) && tiles_after_copies() {
+    // With the pieces' bytes on the graphics queue (`crate::host::pieces_on_graphics`) the copy
+    // queue writes none of these buffers: nothing to go behind, and no fence for it to wait on.
+    let copy_writes_geometry = !crate::host::pieces_on_graphics();
+    if copy_writes_geometry && geometry_any && (!unmaps.is_empty() || !maps.is_empty()) && tiles_after_copies() {
         host.tiles_behind_copies();
     }
     if !unmaps.is_empty() {
@@ -558,7 +561,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
-    if geometry {
+    if geometry && copy_writes_geometry {
         host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.

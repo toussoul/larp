@@ -6599,6 +6599,22 @@ fn inline_small_copies(host: &Host) -> bool {
     asked.unwrap_or_else(|| host.is_uma())
 }
 
+/// Whether the pieces' bytes (`crate::pieces`) go up on the graphics queue,
+/// behind their chunks' mappings there ([`Host::pieces_up`]), instead of on
+/// the copy queue: on unless `LARP_PIECES_ON_GRAPHICS=0`. On the copy queue
+/// they made it wait for the mappings (`Host::copies_behind_tiles`), which
+/// stand behind every list the graphics queue had, and the next submission
+/// then waited for the copy queue, a chain graphics -> mappings -> copies ->
+/// graphics each frame chunks are mapped (larpcity/larp pull request 5695).
+pub(crate) fn pieces_on_graphics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PIECES_ON_GRAPHICS").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "pieces: their bytes go up on the graphics queue (LARP_PIECES_ON_GRAPHICS)");
+        on
+    })
+}
+
 /// `LARP_SWEEP_SETTLE=1`: restores the legacy 5 s full-GPU settle before `sweep()`.
 fn sweep_settle() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -7052,14 +7068,22 @@ impl Host {
                 && total_bytes <= INLINE_COPY_MAX_BYTES
                 && copy_queue_idle;
 
+            let on_graphics = pieces_on_graphics();
             if !pieces.is_empty() {
                 crate::sparse::send(self);
-                if !can_inline {
+                if on_graphics {
+                    // Behind their chunks' mappings on the same queue ([`Host::pieces_up`]).
+                    let refs: Vec<CopyRef<'_>> = pieces
+                        .iter()
+                        .map(|c| CopyRef { class: c.class, to: &c.to, from: &c.from, offset: c.offset, at: c.at, len: c.len })
+                        .collect();
+                    self.pieces_up(number, &refs);
+                } else if !can_inline {
                     self.copies_behind_tiles();
                 }
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for c in &pieces {
+            for c in pieces.iter().filter(|_| !on_graphics) {
                 copies.push(CopyRef {
                     class: c.class,
                     to: &c.to,
@@ -7092,7 +7116,7 @@ impl Host {
                 }
             }
             if !can_inline || !self.copy_send_inline_graphics(number, &copies) {
-                if !pieces.is_empty() && can_inline {
+                if !pieces.is_empty() && can_inline && !on_graphics {
                     // Fallback if inline list creation failed: ensure copy_queue orders after sparse::send.
                     self.copies_behind_tiles();
                 }
@@ -7383,6 +7407,82 @@ impl Host {
         true
     }
 
+    /// The pieces' bytes (`crate::pieces`) up on the graphics queue, ahead
+    /// of submission `number`'s lists and behind the mappings of their
+    /// chunks there (`crate::sparse::send`, called before), in one small
+    /// list: runs that overlap apart by a barrier, as on the copy queue, and
+    /// a barrier from the copies to everything behind them. Nothing on
+    /// another queue is waited for: a piece's bytes are written before any
+    /// list uses the piece, and the chunk was mapped on this queue. Compute
+    /// submissions from here on go behind them, as behind any send there
+    /// ([`Host::sends_signal`]). The lists are kept until `number` has
+    /// finished; what they read and write is the caller's to keep.
+    fn pieces_up(&self, number: u64, copies: &[CopyRef<'_>]) {
+        let _zone = larp_tracy::zone!("pieces_up");
+        if copies.is_empty() {
+            return;
+        }
+        let mut runs = copy_runs(copies);
+        if runs.is_empty() {
+            return;
+        }
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list to send the pieces' bytes up"));
+        };
+        let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+            fail(format_args!("the pieces' list has no enhanced barriers"));
+        };
+        self.sends_made.store(true, Ordering::Relaxed);
+        crate::cardzones::layer(&list, true, "layer: pieces' bytes up");
+        let opt = crate::perf_flags::opt_copy_batch();
+        let copy_between = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+        };
+        let between_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &copy_between },
+        };
+        let copy_after = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
+        let after_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &copy_after },
+        };
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        // SAFETY: `list` is open on a DIRECT allocator; the buffers stay live
+        // until `number` finishes (the caller retires them).
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                for (r_idx, run) in runs.iter_mut().enumerate() {
+                    if r_idx > 0 {
+                        list7.Barrier(&[between_group]);
+                    }
+                    copy_runs_emit(&list, copies, run, opt, &mut local);
+                }
+                list7.Barrier(&[after_group]);
+                crate::cardzones::layer_close(&list);
+                list.Close()?;
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("the pieces' bytes could not be sent up on the graphics queue ({e})"));
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        keep_small(number, (lease, list), Vec::new());
+        record_copy_stats(local, 0);
+    }
+
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
@@ -7528,8 +7628,16 @@ impl Host {
             return;
         }
         crate::sparse::send(self);
-        self.copies_behind_tiles();
-        self.copy_send(number, &copies);
+        if pieces_on_graphics() {
+            let refs: Vec<CopyRef<'_>> = copies
+                .iter()
+                .map(|c| CopyRef { class: c.class, to: &c.to, from: &c.from, offset: c.offset, at: c.at, len: c.len })
+                .collect();
+            self.pieces_up(number, &refs);
+        } else {
+            self.copies_behind_tiles();
+            self.copy_send(number, &copies);
+        }
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose
         // queue runs behind the copies: the upload memory, and the buffer
