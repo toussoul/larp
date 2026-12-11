@@ -66,6 +66,20 @@ struct State {
     /// Lists opened on it since its reset (each one a command buffer the
     /// allocator keeps, under vkd3d-proton), for the counts.
     lists: u32,
+    /// The most lists opened on it between two of its resets: about the
+    /// command buffers it keeps.
+    most: u32,
+    /// The thread that took it last ([`thread_number`]; 0 for none).
+    owner: u64,
+}
+
+/// A number for the calling thread, for [`State::owner`].
+fn thread_number() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static NUMBER: u64 = NEXT.fetch_add(1, Relaxed);
+    }
+    NUMBER.try_with(|n| *n).unwrap_or(0)
 }
 
 impl Drop for Pooled {
@@ -188,7 +202,12 @@ fn renewed(pooled: &Pooled) -> bool {
 /// or releases it when it is due for renewal ([`renewed`]).
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
-    let lists = std::mem::take(&mut lock(&pooled).lists);
+    let lists = {
+        let mut state = lock(&pooled);
+        let lists = std::mem::take(&mut state.lists);
+        state.most = state.most.max(lists);
+        lists
+    };
     MOST_LISTS.fetch_max(u64::from(lists), Relaxed);
     if renewed(&pooled) {
         return;
@@ -291,8 +310,25 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
+///
+/// A kept one is the last this thread gave back, if it gave one back, else
+/// the one that keeps the fewest command buffers. An allocator keeps as
+/// many as the most lists ever opened on it between two resets, each at
+/// the most it held: one thread of the title records about a hundred lists
+/// a frame, most a few, and with kept allocators handed to any thread, each
+/// of them came to keep a hundred (some four thousand command buffers, in
+/// the card's memory the processor reads, under RADV, for some 225 lists a
+/// frame).
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = {
+        let me = thread_number();
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let free = &mut free[kind];
+        let at = free.iter().rposition(|p| me != 0 && lock(p).owner == me).or_else(|| {
+            (0..free.len()).min_by_key(|&i| lock(&free[i]).most)
+        });
+        at.map(|i| free.remove(i))
+    };
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -306,7 +342,11 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             Arc::new(Pooled { allocator, kind, born: crate::queue::presented(), state: Mutex::default() })
         }
     };
-    lock(&pooled).taken = taken;
+    {
+        let mut state = lock(&pooled);
+        state.taken = taken;
+        state.owner = thread_number();
+    }
     Ok(pooled)
 }
 
