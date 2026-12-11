@@ -17,9 +17,10 @@
 //! back once its flight has landed, or dropped. When the frame has moved on
 //! and every lease is back, the allocator is reset and kept for the next
 //! thread that needs one; one that no list was opened on for about five
-//! minutes is released, with the memory it grew to. The lists the card may
-//! still run hold their leases, and only those: that is what keeps an
-//! allocator from being reset under them, whichever thread recorded,
+//! minutes is released, with the memory it grew to, and one used for about
+//! five minutes is released at its reset and made again. The lists the
+//! card may still run hold their leases, and only those: that is what keeps
+//! an allocator from being reset under them, whichever thread recorded,
 //! submitted or landed them.
 
 use std::cell::RefCell;
@@ -38,6 +39,8 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
+    /// The frame it was made in, for its renewal ([`RENEW_FRAMES`]).
+    born: u64,
     state: Mutex<State>,
 }
 
@@ -141,9 +144,46 @@ fn trim(frame: u64) {
     drop(idle);
 }
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// Frames an allocator is used for before it is released at its reset and
+/// a new one made in its place (about five minutes at 60 frames a second).
+/// A reset allocator keeps its command buffers (under vkd3d-proton, about a
+/// hundred to one of ours), each at the most it held, and under RADV each
+/// with blocks of its own in the card's memory the processor reads: two
+/// gigabytes after twenty minutes, which grew with the play and which no
+/// pool of ours counts. Made again, it holds what the last five minutes
+/// needed.
+const RENEW_FRAMES: u64 = 18_000;
+
+/// Frames between two renewals, so that allocators made together are not
+/// all made again in one frame.
+const RENEW_SPACING: u64 = 30;
+
+/// The last frame an allocator was renewed in.
+static RENEWED_IN: AtomicU64 = AtomicU64::new(0);
+
+/// `pooled`, free to reset, is old enough to be released instead (and no
+/// other was in the last [`RENEW_SPACING`] frames): it is, and the next
+/// [`take`] makes a new one.
+fn renewed(pooled: &Pooled) -> bool {
+    let frame = crate::queue::presented();
+    if frame < pooled.born + RENEW_FRAMES {
+        return false;
+    }
+    let last = RENEWED_IN.load(Relaxed);
+    if frame < last + RENEW_SPACING || RENEWED_IN.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return false;
+    }
+    COUNTS[RENEWED].fetch_add(1, Relaxed);
+    true
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse,
+/// or releases it when it is due for renewal ([`renewed`]).
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
+    if renewed(&pooled) {
+        return;
+    }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -253,7 +293,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            Arc::new(Pooled { allocator, kind, born: crate::queue::presented(), state: Mutex::default() })
         }
     };
     lock(&pooled).taken = taken;
@@ -290,18 +330,19 @@ const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
 const TRIMMED: usize = 5;
+const RENEWED: usize = 6;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
 /// ([`skipped`]); allocators alive; and allocators released unused
-/// ([`trim`]) since the start.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// ([`trim`]) and renewed ([`renewed`]) since the start.
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// For the memory line: allocators alive, of them reset and free, and those
-/// released as unused since the start.
-pub(crate) fn figures() -> [u64; 3] {
+/// released as unused and renewed since the start.
+pub(crate) fn figures() -> [u64; 4] {
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
-    [COUNTS[ALIVE].load(Relaxed), free as u64, COUNTS[TRIMMED].load(Relaxed)]
+    [COUNTS[ALIVE].load(Relaxed), free as u64, COUNTS[TRIMMED].load(Relaxed), COUNTS[RENEWED].load(Relaxed)]
 }
 
 /// A submission did not send a host list: it was given back with nothing

@@ -488,9 +488,10 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
-    let [alive, free, trimmed] = crate::allocators::figures();
+    let [alive, free, trimmed, renewed] = crate::allocators::figures();
     let text = format!(
-        "{text}; command allocators: {alive} alive, {free} of them reset and free, {trimmed} released unused since the start"
+        "{text}; command allocators: {alive} alive, {free} of them reset and free, {trimmed} released unused and \
+         {renewed} renewed since the start"
     );
     if memory_log() {
         tracing::info!("{text}");
