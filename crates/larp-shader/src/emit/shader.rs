@@ -317,16 +317,24 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
-    /// Byte offsets known to lie below [`CONSTANTS_REACH`] (the start of a
-    /// table's constants): adding a constant below 2^16 to one cannot wrap,
-    /// so [`Shader::op`] may bound such a sum by its base.
+    /// Byte offsets bounded at [`CONSTANTS_REACH`] where they are made (the
+    /// start of a table's constants, `lower.rs` `table_constants`): one plus
+    /// a constant up to `RAW_MOST - CONSTANTS_REACH` stays within
+    /// [`RAW_MOST`], so [`Shader::bound`] adds no bound of its own.
     pub bounded: std::collections::HashSet<V>,
     /// The bytes a raw view begins early by (`lower.rs` `view_shift`):
     /// below `CONSTANTS_REACH`, so a constant below 2^16 added to one
     /// cannot wrap. (Not [`Shader::bounded`]: a bound on the shift alone
     /// is shared by loads far apart, which keeps it live across them.)
     pub shifts: std::collections::HashSet<V>,
+    /// Byte offsets already bounded at `RAW_MOST - 64` (`lower.rs`
+    /// `shifted`): adding a constant below 64 to one stays within
+    /// [`RAW_MOST`], so [`Shader::bound`] adds no bound of its own.
+    pub capped: std::collections::HashSet<V>,
 }
+
+/// The bound on a raw access's byte offset ([`Shader::op`]).
+pub const RAW_MOST: u32 = 0x7fff_ffc0;
 
 impl Shader {
     /// Whether a compute shader's thread group is declared as one row (see
@@ -414,6 +422,7 @@ impl Shader {
             entry,
             bounded: Default::default(),
             shifts: Default::default(),
+            capped: Default::default(),
         }
     }
 
@@ -482,7 +491,7 @@ impl Shader {
             // the first coordinate.
             139 | 140 | 68 | 69 | 79 | 78 => {
                 let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { RAW_MOST };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     // (Byte offsets only: an element index wraps by other steps.)
@@ -516,9 +525,9 @@ impl Shader {
 
     /// `min(x, most)` for [`Shader::op`]'s bound (`dx.op.binary` UMin). Of
     /// a sum `base + k` with a constant `k`, the bound is put on the base:
-    /// `min(base, CONSTANTS_REACH) + k` for a [`Shader::bounded`] or
-    /// [`Shader::shifts`] base (below that already, so the sum cannot
-    /// wrap), else `min(base, most - 64) + k` for `k` below 64 (the dwords
+    /// `min(base, CONSTANTS_REACH) + k` for a [`Shader::shifts`] base
+    /// (below that already, so the sum cannot wrap; a
+    /// [`Shader::bounded`] base is bounded there already), else `min(base, most - 64) + k` for `k` below 64 (the dwords
     /// of one console load). That differs from the sum's bound only where
     /// both lie past every host view (the largest shows `CONSTANTS_REACH`
     /// bytes), or for a base within 64 bytes below 2^32 whose sum wraps
@@ -543,11 +552,25 @@ impl Shader {
         // any other, 64 below `most`. (A sum between that and `most` is past
         // every host buffer either way: the largest raw view shows
         // `CONSTANTS_REACH` bytes.)
+        // A capped base (at most `RAW_MOST - 64`) plus below 64: in bounds.
+        if most == RAW_MOST
+            && (self.capped.contains(&x)
+                || split.is_some_and(|(base, k)| k < 64 && self.capped.contains(&base)))
+        {
+            return x;
+        }
+        // A bounded base (at most `CONSTANTS_REACH`) plus up to
+        // `most - CONSTANTS_REACH`: in bounds.
+        let reach = CONSTANTS_REACH as u32;
+        if self.bounded.contains(&x)
+            || split.is_some_and(|(base, k)| k <= most - reach && self.bounded.contains(&base))
+        {
+            return x;
+        }
         if let Some((base, k)) = split
             && k > 0
         {
-            let reach = CONSTANTS_REACH as u32;
-            let (last, most_k) = if self.bounded.contains(&base) || self.shifts.contains(&base) {
+            let (last, most_k) = if self.shifts.contains(&base) {
                 (reach, most - reach)
             } else {
                 (most - 64, 63)
@@ -1363,16 +1386,31 @@ mod bound_tests {
     #[test]
     fn bases_below_the_reach_keep_their_values() {
         let reach = CONSTANTS_REACH as u32;
-        for set in [0, 1] {
-            let mut s = Shader::new(false);
-            let base = opaque(&mut s);
-            if set == 0 { s.bounded.insert(base) } else { s.shifts.insert(base) };
-            for k in [4, 0x5d0, 0xffc0] {
-                assert_eq!(hoisted(&mut s, base, k), Some((reach, k)), "k = {k:#x}");
-            }
-            // Past `MOST - CONSTANTS_REACH` the sum could pass `MOST`.
-            assert_eq!(hoisted(&mut s, base, 0xffc1), None);
+        let mut s = Shader::new(false);
+        let base = opaque(&mut s);
+        s.shifts.insert(base);
+        for k in [4, 0x5d0, 0xffc0] {
+            assert_eq!(hoisted(&mut s, base, k), Some((reach, k)), "k = {k:#x}");
         }
+        // Past `MOST - CONSTANTS_REACH` the sum could pass `MOST`.
+        assert_eq!(hoisted(&mut s, base, 0xffc1), None);
+    }
+
+    /// A base bounded at the reach where it is made takes no second bound,
+    /// alone or plus up to `MOST - CONSTANTS_REACH`; past that the sum is
+    /// bounded itself.
+    #[test]
+    fn bounded_bases_take_no_bound_of_their_own() {
+        let mut s = Shader::new(false);
+        let base = opaque(&mut s);
+        s.bounded.insert(base);
+        assert_eq!(s.bound(s.entry, base, MOST), base);
+        for k in [4, 0x5d0, 0xffc0] {
+            let kv = s.m.i32(k);
+            let x = s.m.bin(s.entry, Bin::Add, base, kv);
+            assert_eq!(s.bound(s.entry, x, MOST), x, "k = {k:#x}");
+        }
+        assert_eq!(hoisted(&mut s, base, 0xffc1), None);
     }
 
     /// The bound's value, as the host computes it.

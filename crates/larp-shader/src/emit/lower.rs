@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{Shader, flags};
+use super::shader::{RAW_MOST, Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
@@ -315,6 +315,9 @@ struct Lower<'a> {
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
+    /// A view table's list byte in `t<SLOT_TABLES>`, made once in the entry
+    /// block, by root parameter ([`Self::list_base`]).
+    list_bases: HashMap<usize, V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -2216,8 +2219,8 @@ thread_local! {
 /// known, as in `larp translate` without a device, counts as 64), whatever
 /// lane pairing makes of them. The constant-read changes measured only on
 /// waves of 64 (RADV) apply there alone: [`Lower::shifted`]'s skipped wrap
-/// check, [`Lower::raw_dwords`]' groups of four, [`Lower::helper_reads_own`]
-/// outside loops and `Shader::bound`. Waves of 32 (NVIDIA, Intel) keep the
+/// check and its bound on the base, [`Lower::raw_dwords`]' groups of four,
+/// [`Lower::helper_reads_own`] outside loops and `Shader::bound`. Waves of 32 (NVIDIA, Intel) keep the
 /// translation they had until those are measured there.
 pub fn host_waves_of_64() -> bool {
     #[cfg(test)]
@@ -2239,6 +2242,15 @@ fn switched_off(cell: &std::sync::OnceLock<bool>, name: &str) -> bool {
 pub fn load_forms() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     host_waves_of_64() && !switched_off(&OFF, "LARP_SHADER_LOADS")
+}
+
+/// The address and bound forms of larpcity/larp#5294, on top of [`load_forms`] (the base
+/// capped once in [`Lower::shifted`], a compute table's constants in 16-byte units, constant
+/// dwords and table list words from one base): with the load forms, unless
+/// `LARP_SHADER_BASES=0`, for A/B measurements.
+pub fn base_forms() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    load_forms() && !switched_off(&OFF, "LARP_SHADER_BASES")
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -2810,6 +2822,7 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             shifts: HashMap::new(),
             constants: HashMap::new(),
+            list_bases: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -8196,6 +8209,11 @@ impl<'a> Lower<'a> {
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
             let mut rows: HashMap<u32, V> = HashMap::new();
+            let dynamic = match constant {
+                Some(_) => None,
+                None if base_forms() => Some(self.constants_base(at, addr)),
+                None => None,
+            };
             for k in 0..count {
                 let x = match constant {
                     Some(base) => {
@@ -8212,9 +8230,16 @@ impl<'a> Lower<'a> {
                         self.as_int(x)
                     }
                     None => {
-                        let off = self.s.m.i32(4 * k);
-                        let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
+                        let base = match dynamic {
+                            Some(base) => base,
+                            None => {
+                                let off = self.s.m.i32(4 * k);
+                                let a = self.s.m.bin(c, Bin::Add, addr, off);
+                                self.constants_base(at, a)
+                            }
+                        };
+                        let k = if dynamic.is_some() { k } else { 0 };
+                        self.constants_dword(h, base, k)
                     }
                 };
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -9311,9 +9336,34 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let (in_heap, slot, offset) = self.in_heap(entry);
-        let at = self.s.m.select(c, in_heap, offset, zero);
-        // (The host keeps a table's constants below `CONSTANTS_REACH`.)
-        self.s.bounded.insert(at);
+        // (The host keeps a table's constants below `CONSTANTS_REACH`, so
+        // a bound there changes nothing.)
+        let at = if self.s.threads.is_some() && base_forms() {
+            // Compute programs (on waves of 64): `min(word's low 28 bits or 0,
+            // CONSTANTS_REACH / 16) << 4`, the byte bounded where it is made
+            // (`Shader::bounded`) and a visible multiple of 16, so
+            // dxil-spirv reads each row with one 16-byte load. Bounded after
+            // the shift, the sum `at + row` hides its alignment and every
+            // row splits into four dword loads (RADV, 50 compute programs:
+            // SGPR spills -4%; the ray-tracing resolve -6% instructions).
+            // In pixel programs the 16-byte rows spill more (+5%, 765
+            // programs) for no fewer instructions, so they keep a bound on
+            // the byte at each use, as on a shift (`Shader::shifts`).
+            let low = self.s.m.i32(0x0fff_ffff);
+            let units = self.s.m.bin(c, Bin::And, entry, low);
+            let units = self.s.m.select(c, in_heap, units, zero);
+            let last = self.s.m.i32((super::shader::CONSTANTS_REACH >> 4) as u32);
+            let i32t = self.s.t.i32;
+            let units = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[units, last]);
+            let four = self.s.m.i32(4);
+            let at = self.s.m.bin(c, Bin::Shl, units, four);
+            self.s.bounded.insert(at);
+            at
+        } else {
+            let at = self.s.m.select(c, in_heap, offset, zero);
+            self.s.shifts.insert(at);
+            at
+        };
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
@@ -9341,14 +9391,30 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// The dword at the computed byte `a` (taken down to a dword's start,
-    /// as a constant buffer's rows are read) of the constants at byte `at`
-    /// of raw buffer `h` ([`Self::table_constants`]).
-    fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
+    /// The byte of raw buffer `h` that the computed byte `a` (taken down to
+    /// a dword's start, as a constant buffer's rows are read) of the
+    /// constants at byte `at` lies at ([`Self::table_constants`]). On waves
+    /// of 64 dword `k` after it is at `+ 4k` ([`Self::constants_dword`]):
+    /// `(a + 4k) & !3` is `(a & !3) + 4k` mod 2^32, so the sum is made once
+    /// per load. On waves of 32 each dword's sum is its own, as before.
+    fn constants_base(&mut self, at: V, a: V) -> V {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
         let a = self.s.m.bin(c, Bin::And, a, whole);
-        let byte = self.s.m.bin(c, Bin::Add, at, a);
+        self.s.m.bin(c, Bin::Add, at, a)
+    }
+
+    /// Dword `k` from byte `base` ([`Self::constants_base`]) of raw buffer
+    /// `h`.
+    fn constants_dword(&mut self, h: V, base: V, k: u32) -> V {
+        let c = self.cur;
+        let byte = match k {
+            0 => base,
+            _ => {
+                let off = self.s.m.i32(4 * k);
+                self.s.m.bin(c, Bin::Add, base, off)
+            }
+        };
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(1);
         let align = self.s.m.i32(4);
@@ -9818,6 +9884,8 @@ impl<'a> Lower<'a> {
         // compute programs: there the sum's terms, kept apart, stay live
         // longer, and the scalar registers spill (measured on RADV: +15%
         // spills over 50 programs; pixel programs lose 2% of their code).
+        // (Nor capped at once there, `min(shift + k, RAW_MOST - 64)`: +9%
+        // SGPR spills and +2% code over the same 50.)
         if let Some(k) = self.s.m.int_sum(off)
             && k < 1 << 16
             && self.s.threads.is_none()
@@ -9826,6 +9894,48 @@ impl<'a> Lower<'a> {
         {
             let k = self.s.m.i32(k);
             return self.s.m.bin(c, Bin::Add, shift, k);
+        }
+        // Waves of 64: `off = base + k` with `k` below 64 (the dwords of one
+        // console load) is shifted on the base alone, capped at
+        // `RAW_MOST - 64` (`Shader::capped`), and `k` added after. The loads
+        // of one base share that work and differ by constants the host
+        // compiler takes as instruction offsets. Past the cap the access
+        // lies past every host view either way, as with `Shader::bound`'s
+        // own hoist. Outside compute programs the cap goes on the base,
+        // `min(base, cap - shift) + shift`: no sum that could wrap, so no
+        // wrap check (a shift lies below `CONSTANTS_REACH`, so below the
+        // cap, `Shader::shifts`). In compute programs `cap - shift`, live
+        // across loads far apart, spills (RADV, 50 programs: +25% SGPR
+        // spills, +4% code), so there the sum is wrap-checked, then capped.
+        if base_forms() {
+            let split = self.s.m.add_operands(off).and_then(|(a, b)| {
+                let k = |v: V| self.s.m.int_sum(v);
+                match (k(a), k(b)) {
+                    (_, Some(k)) if k < 64 => Some((a, k)),
+                    (Some(k), _) if k < 64 => Some((b, k)),
+                    _ => None,
+                }
+            });
+            let (base, k) = split.unwrap_or((off, 0));
+            debug_assert!(self.s.shifts.contains(&shift), "a shift of unknown size");
+            let cap = self.s.m.i32(RAW_MOST - 64);
+            let i32t = self.s.t.i32;
+            let u = if self.s.threads.is_none() {
+                let room = self.s.m.bin(c, Bin::Sub, cap, shift);
+                let t = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[base, room]);
+                self.s.m.bin(c, Bin::Add, t, shift)
+            } else {
+                let biased = self.s.m.bin(c, Bin::Add, base, shift);
+                let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
+                let t = self.s.m.select(c, wrapped, base, biased);
+                self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[t, cap])
+            };
+            self.s.capped.insert(u);
+            if k == 0 {
+                return u;
+            }
+            let k = self.s.m.i32(k);
+            return self.s.m.bin(c, Bin::Add, u, k);
         }
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
@@ -9936,6 +10046,50 @@ impl<'a> Lower<'a> {
         Ok(self.heap_slot(root, at, sampler))
     }
 
+    /// The byte in `t<SLOT_TABLES>` of the list of the view table that root
+    /// parameter `param` names, `(user >> 5) << 2`, made once in the entry
+    /// block. Entry `k`'s word is at `+ 4k`: the host's list offsets
+    /// (`draw.rs` `stage_lists`, user data = byte offset * 8) stay far
+    /// below 2^32 - 2^24, so `(user + 32k) >> 5` is `(user >> 5) + k` for a
+    /// fixed entry up to 2^24 bytes in.
+    fn list_base(&mut self, param: usize) -> Option<V> {
+        if let Some(&v) = self.list_bases.get(&param) {
+            return Some(v);
+        }
+        let Val::I32(u) = self.user(param, 0) else {
+            return None;
+        };
+        let entry = self.s.entry;
+        let five = self.s.m.i32(5);
+        let two = self.s.m.i32(2);
+        let slot = self.s.m.bin(entry, Bin::LShr, u, five);
+        // (Not bounded here, `min(user >> 5, REACH >> 2) << 2` in
+        // `Shader::bounded` as a table's constant rows: +10% SGPR spills,
+        // +4% code over 50 compute programs.)
+        let base = self.s.m.bin(entry, Bin::Shl, slot, two);
+        self.list_bases.insert(param, base);
+        Some(base)
+    }
+
+    /// The list word at `byte` of `t<SLOT_TABLES>`, in the current block.
+    fn list_word(&mut self, byte: V) -> V {
+        let c = self.cur;
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        self.as_int(f)
+    }
+
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
@@ -9947,6 +10101,28 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        // A table's descriptor at a fixed entry, on waves of 64: its list
+        // word at the list's byte, made once ([`Self::list_base`]), plus 4
+        // per entry.
+        if root == RootType::Table
+            && !sampler
+            && base_forms()
+            && a.dynamic.is_none()
+            && let Some(total) = a.offset.checked_add(4 * u32::from(first))
+            && total & 31 == 0
+            && total <= 1 << 24
+            && let Some(base) = self.list_base(a.param)
+        {
+            let c = self.cur;
+            let byte = match total >> 3 {
+                0 => base,
+                k => {
+                    let k = self.s.m.i32(k);
+                    self.s.m.bin(c, Bin::Add, base, k)
+                }
+            };
+            return Ok(self.list_word(byte));
+        }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -9994,20 +10170,7 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-                let iu = self.s.m.undef(i32t);
-                let mask = self.s.m.i8(1);
-                let align = self.s.m.i32(4);
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, byte, iu, mask, align],
-                );
-                let f = self.s.m.extract(c, r, 0);
-                self.as_int(f)
+                self.list_word(byte)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
@@ -13817,12 +13980,22 @@ impl<'a> Lower<'a> {
                 Some((h, _)) => h,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
+            let one = base_forms();
+            let base = placed.filter(|_| one).map(|(_, at)| self.constants_base(at, byte));
             for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = match placed {
-                    Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
+                let x = match (base, placed) {
+                    (Some(base), _) => self.constants_dword(h, base, k),
+                    (None, Some((_, at))) => {
+                        let four = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, byte, four);
+                        let base = self.constants_base(at, a);
+                        self.constants_dword(h, base, 0)
+                    }
+                    (None, None) => {
+                        let four = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, byte, four);
+                        self.cbuffer_dword(h, a)
+                    }
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }

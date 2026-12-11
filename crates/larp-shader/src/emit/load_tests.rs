@@ -70,6 +70,15 @@ const fn buffer_store_dword(vdata: u8, srsrc: u8) -> [u32; 2] {
     ]
 }
 
+/// MUBUF `buffer_load_dword vdata, vaddr, s[srsrc:srsrc+3], 0 offen
+/// offset:offset`.
+const fn buffer_load_dword_offen(vdata: u8, vaddr: u8, srsrc: u8, offset: u32) -> [u32; 2] {
+    [
+        0x38 << 26 | 0x0C << 18 | 1 << 12 | offset,
+        0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+    ]
+}
+
 const V_MOV: u16 = 0x001;
 const V_READFIRSTLANE: u16 = 0x002;
 const V_ADD_NC_U32: u32 = 0x25;
@@ -324,15 +333,15 @@ fn a_constant_row_bounds_its_base_up_to_the_last_row_that_stays_in_bounds() {
     use super::shader::CONSTANTS_REACH;
     const MOST: i64 = 0x7fff_ffc0;
     // `s_buffer_load_dword s16, s[12:15], offset` through a table's
-    // constant view (its bytes at `at`, a byte kept below
-    // `CONSTANTS_REACH`): its row `at + offset` is bounded on `at` while
-    // `offset` is at most `MOST - CONSTANTS_REACH` (0xffc0), so the sum
-    // stays within `MOST`; one row further, and at the largest offset an
-    // SMEM instruction holds, the sum is bounded itself. Row 0 adds
-    // nothing.
-    let reach = CONSTANTS_REACH as i64;
+    // constant view (its bytes at `at`, bounded at `CONSTANTS_REACH` in
+    // units of 16 bytes before the shift that makes it a byte, so the
+    // offset shows its alignment): its row `at + offset` takes no bound
+    // while `offset` is at most `MOST - CONSTANTS_REACH` (0xffc0), as the
+    // sum stays within `MOST`; one row further, and at the largest offset
+    // an SMEM instruction holds, the sum is bounded itself.
+    let units = CONSTANTS_REACH as i64 >> 4;
     for (offset, want) in [
-        (0x0, Some(MOST)),
+        (0x0, None),
         (0x10, None),
         (0xffc0, None),
         (0xffd0, Some(MOST)),
@@ -343,10 +352,71 @@ fn a_constant_row_bounds_its_base_up_to_the_last_row_that_stays_in_bounds() {
         let calls = lower_program_with(HwStage::Cs, &body, ResourceType::Cbv);
         let (rows, all) = row_bounds(&calls);
         assert_eq!(rows, vec![want], "offset {offset:#x}");
-        assert_eq!(
-            all.contains(&reach),
-            want.is_none(),
-            "offset {offset:#x}: a bound at CONSTANTS_REACH in {all:#x?}"
+        assert!(all.contains(&units), "offset {offset:#x}: no bound on the units in {all:#x?}");
+        assert!(
+            !all.contains(&(CONSTANTS_REACH as i64)),
+            "offset {offset:#x}: a second bound on the byte in {all:#x?}"
         );
+    }
+}
+
+/// Two loads 16 bytes apart from one per-lane byte through a table's raw
+/// view (a view the host begins early, `lower.rs` `shifted`). On waves of
+/// 64 the base is bounded and shifted once: in a pixel program
+/// `min(base, RAW_MOST - 64 - shift) + shift` and both loads read at sums;
+/// in a compute program the shifted base is bounded at `RAW_MOST - 64`, the
+/// first load reads there and the second 16 on. No load keeps a bound of
+/// its own. On waves of 32 each load's offset is bounded itself.
+#[test]
+fn loads_from_one_base_share_its_bound() {
+    use super::shader::RAW_MOST;
+    let mut body = v_mbcnt_lo(1).to_vec();
+    body.extend(buffer_load_dword_offen(2, 1, 12, 0));
+    body.extend(buffer_load_dword_offen(3, 1, 12, 16));
+    body.push(vop2(V_ADD_NC_U32, 0, 256 + 2, 3));
+    // Each one-dword load's offset: `Some(bound)` where a `UMin` gives it,
+    // `None` where it is a sum.
+    let offsets = |stage: HwStage, wave32: bool| {
+        let prev = super::lower::TEST_HOST_WAVE32.replace(Some(wave32));
+        let calls = lower_program(stage, &body);
+        super::lower::TEST_HOST_WAVE32.set(prev);
+        // A handle: through `annotateHandle` to the call that made it.
+        let made = |mut n: usize| loop {
+            match (calls[n].0.as_str(), calls[n].1.get(1)) {
+                ("dx.op.annotateHandle", Some(&CallArg::Call(m))) => n = m,
+                _ => return &calls[n],
+            }
+        };
+        // (Not the table's list words, `t<SLOT_TABLES>`: one base per
+        // table, `Lower::list_base`.)
+        let list = |a: &[CallArg]| {
+            matches!(a[1], CallArg::Call(h) if made(h).1.get(2)
+                == Some(&CallArg::Int(super::shader::SLOT_TABLES.into())))
+        };
+        calls
+            .iter()
+            .filter(|(n, a)| {
+                n.starts_with("dx.op.rawBufferLoad") && a.get(4) == Some(&CallArg::Int(1)) && !list(a)
+            })
+            .map(|(_, a)| match a[2] {
+                CallArg::Call(i) => match calls[i].1[..] {
+                    [CallArg::Int(40), _, CallArg::Int(b)] => Some(b),
+                    _ => panic!("an offset from {}", calls[i].0),
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (most, cap) = (RAW_MOST as i64, RAW_MOST as i64 - 64);
+    // (The host's shift words are one-dword loads too, bounded at `most`.)
+    let o = offsets(HwStage::Ps, false);
+    assert_eq!(o.iter().filter(|b| b.is_none()).count(), 2, "{o:?}");
+    assert!(o.iter().all(|&b| b.is_none() || b == Some(most)), "{o:?}");
+    let o = offsets(HwStage::Cs, false);
+    assert!(o.windows(2).any(|w| w == [Some(cap), None]), "{o:?}");
+    assert_eq!(o.iter().filter(|b| b.is_none()).count(), 1, "{o:?}");
+    for stage in [HwStage::Ps, HwStage::Cs] {
+        let o = offsets(stage, true);
+        assert!(o.iter().all(|&b| b == Some(most)), "{o:?}");
     }
 }
