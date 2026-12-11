@@ -599,7 +599,9 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let fed_direct = crate::heapfeed::direct_bytes();
+    let [objects_direct, taken_direct] = crate::shadow::direct_uploads();
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && fed_direct == 0 && objects_direct == 0 && taken_direct == 0 {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -610,7 +612,8 @@ pub(crate) fn copy_line(frames: f64) {
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; sends made early, \
-         before a submission, {:.1}",
+         before a submission, {:.1}; written straight into card memory the CPU maps, with no copy (MB), of the fed \
+         graphics heap {:.2}, of buffer objects {:.2}, of taken buffers {:.2}",
         h.0,
         h.1,
         o.0,
@@ -624,6 +627,9 @@ pub(crate) fn copy_line(frames: f64) {
         n(waits[0]),
         n(waits[1]),
         n(EARLY_SENDS.swap(0, Ordering::Relaxed)),
+        mb(fed_direct),
+        mb(objects_direct),
+        mb(taken_direct),
     );
 }
 
@@ -14856,22 +14862,7 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        let supported = *SUPPORTED.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            let supported = asked.is_ok() && options.GPUUploadHeapSupported.as_bool();
-            tracing::info!(supported, way = "GPU_UPLOAD", "card memory the CPU maps");
-            supported
-        });
-        if !supported {
+        if !self.card_mapped_supported() {
             return None;
         }
         let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
@@ -14917,6 +14908,70 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// Whether the device has card memory the CPU maps
+    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: `GPUUploadHeapSupported`, which wants
+    /// a large BAR). Asked once, and said.
+    pub(crate) fn card_mapped_supported(&self) -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            let supported = asked.is_ok() && options.GPUUploadHeapSupported.as_bool();
+            tracing::info!(supported, way = "GPU_UPLOAD", "card memory the CPU maps");
+            supported
+        })
+    }
+
+    /// [`Host::uav_buffer_in_heap`], with the heap in card memory the CPU
+    /// maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`, write-combined: written, never
+    /// read): the buffer, the heap, and the buffer's first byte as the CPU
+    /// maps it, for the buffer's life. `None` where the device has no such
+    /// memory ([`Host::card_mapped_supported`]) or it could not be had; the
+    /// caller then makes the heap in plain card memory.
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_mapped_heap(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        if !self.card_mapped_supported() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size.max(1),
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let Some(heap) = made.ok().and(heap) else {
+            tracing::warn!(size, "host buffers: no heap in card memory the CPU maps; plain card memory instead");
+            return None;
+        };
+        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live buffer in a CPU-visible heap, mapped whole for its
+        // life (a resource is unmapped when it is released).
+        if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            tracing::warn!(error = %e, size, "host buffers: a buffer in card memory the CPU maps did not map");
+            return None;
+        }
+        if data.is_null() {
+            return None;
+        }
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::hostmem::heap(pool, &heap);
+        note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
+        Some((buffer, heap, data.cast()))
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
