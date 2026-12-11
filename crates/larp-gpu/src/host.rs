@@ -2210,6 +2210,9 @@ fn create() -> windows::core::Result<Host> {
         // (`larp_shader::emit::heap_first_lane`). Before any shader is translated.
         let is_amd = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        // AMD under Wine (Mesa): the legacy-product form its compiler folds into `fmulz`
+        // (`larp_shader::emit::fmulz_form`, larpcity/larp#5565).
+        larp_shader::emit::set_host_amd_on_wine(is_amd && on_wine());
         tracing::info!(
             is_amd,
             heap_first_lane = larp_shader::emit::heap_first_lane(),

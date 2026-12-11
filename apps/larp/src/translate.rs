@@ -192,7 +192,9 @@ pub fn run(
         );
     }
     if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
+        // As the runtime does (`larp_gpu` host setup); without a device the flag stays off.
+        let host = Host::new().map_err(anyhow::Error::msg)?;
+        larp_shader::emit::set_host_amd_on_wine(host.amd() && larp_hle::on_wine());
     }
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));

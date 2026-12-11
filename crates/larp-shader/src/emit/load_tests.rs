@@ -420,3 +420,32 @@ fn loads_from_one_base_share_its_bound() {
         assert!(o.iter().all(|&b| b == Some(most)), "{o:?}");
     }
 }
+
+/// `lower.rs` `legacy_mul`'s `fmulz` form (`fmulz_form`, larpcity/larp#5565), modelled on the
+/// CPU: `(b == 0 ? 0 : a) × (a == 0 ? 0 : b)`, and `a × (a == 0 ? 0 : k)` for a constant
+/// non-zero `k`, give the console's legacy product (`0` where a factor is `±0`, else `a × b`)
+/// for every pair of edge values, but for the sign of a zero. A constant `0` keeps the
+/// two-select form: `a × 0` would be NaN for an infinite or NaN `a`.
+#[test]
+fn the_fmulz_form_is_the_legacy_product_but_for_the_sign_of_a_zero() {
+    let edges = [
+        0.0f32, -0.0, 1.0, -1.0, 0.5, -2.0, 3.0e38, -3.0e38, 1.0e-38, f32::MIN_POSITIVE,
+        f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let legacy = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+    let two = |a: f32, b: f32| (if b == 0.0 { 0.0 } else { a }) * (if a == 0.0 { 0.0 } else { b });
+    let one = |a: f32, k: f32| a * (if a == 0.0 { 0.0 } else { k });
+    let same = |got: f32, want: f32| {
+        (got.is_nan() && want.is_nan()) || got == want // (`==`: +0 and -0 alike)
+    };
+    for &a in &edges {
+        for &b in &edges {
+            assert!(same(two(a, b), legacy(a, b)), "({a}, {b}): {} {}", two(a, b), legacy(a, b));
+            if b != 0.0 {
+                assert!(same(one(a, b), legacy(a, b)), "({a}, k = {b}): {} {}", one(a, b), legacy(a, b));
+            }
+        }
+    }
+    // Why a constant 0 is left out of the one-select form.
+    assert!(one(f32::INFINITY, 0.0).is_nan() && legacy(f32::INFINITY, 0.0) == 0.0);
+}

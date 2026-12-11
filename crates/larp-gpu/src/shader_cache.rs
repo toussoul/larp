@@ -82,6 +82,10 @@ fn build() -> &'static [u8; 32] {
         // And the address forms of larpcity/larp#5294 on top of them,
         // `base_forms` (`LARP_SHADER_BASES=0` turns them off).
         hash.update(&[u8::from(larp_shader::emit::base_forms())]);
+        // And the legacy product's form (larpcity/larp#5565): Mesa's `fmulz` form on an AMD
+        // host under Wine, `fmulz_form` (`LARP_SHADER_FMULZ=0` turns it off).
+        hash.update(&[u8::from(larp_shader::emit::host_amd_on_wine())]);
+        hash.update(&[u8::from(larp_shader::emit::fmulz_form())]);
         // And whether pixel programs read their heap indices as one value for the wave (an
         // AMD host's default, `larp_shader::emit::heap_first_lane`).
         hash.update(&[u8::from(larp_shader::emit::heap_first_lane())]);

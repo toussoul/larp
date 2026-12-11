@@ -1994,6 +1994,41 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host GPU is AMD's and runs under Wine; see [`set_host_amd_on_wine`].
+static HOST_AMD_ON_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_amd_on_wine`] as given, whatever
+    /// [`set_host_amd_on_wine`] said.
+    pub(super) static TEST_HOST_AMD_ON_WINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU is AMD's (vendor 0x1002) and the process runs under Wine, where
+/// Mesa's compiler folds the open-coded `fmulz` form of a legacy product
+/// ([`Lower::legacy_mul`]); AMD's Windows compiler does not (larpcity/larp#5294). Unknown
+/// (no device, as in `larp translate` without pipelines): false, the form before.
+pub fn set_host_amd_on_wine(amd_on_wine: bool) {
+    HOST_AMD_ON_WINE.store(amd_on_wine, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is AMD's under Wine ([`set_host_amd_on_wine`]).
+pub fn host_amd_on_wine() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_AMD_ON_WINE.get() {
+        return on;
+    }
+    HOST_AMD_ON_WINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The legacy product in the form Mesa folds into `fmulz` (larpcity/larp#5565,
+/// [`Lower::legacy_mul`]): on waves of 64 of an AMD host under Wine, unless
+/// `LARP_SHADER_FMULZ=0`, for A/B measurements.
+pub fn fmulz_form() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_waves_of_64() && host_amd_on_wine() && !switched_off(&OFF, "LARP_SHADER_FMULZ")
+}
+
 /// Whether a heap index that is not marked non-uniform is read as one value for the wave
 /// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]), in
 /// pixel programs: on by default on an AMD host, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
@@ -5130,8 +5165,27 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
+        // AMD under Wine (Mesa, waves of 64, [`fmulz_form`]): `(b == 0 ? 0 : a) × (a == 0 ? 0 :
+        // b)`, the form Mesa's `nir_opt_algebraic` folds into one `fmulz`
+        // (`v_mul_dx9_zero_f32`), and with a constant non-zero factor `a × (a == 0 ? 0 : k)`; it
+        // folds only part of the select of the product. RADV, 765 pixel programs: -5.7% code,
+        // -17% SGPR spills (larpcity/larp#5565). A -0 factor times a non-zero one may give -0
+        // where the console gives +0: Mesa itself makes `fmulz` by a finite non-zero constant a
+        // plain product. (A constant 0 keeps the two-select form: `a × 0` is NaN for an
+        // infinite or NaN `a` where the console gives 0.)
+        if fmulz_form() {
+            let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+            let a2 = if self.s.m.float_k(b).is_some_and(|k| k != 0.0) {
+                a
+            } else {
+                let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+                self.s.m.select(c, bz, zero, a)
+            };
+            let b2 = self.s.m.select(c, az, zero, b);
+            return self.s.m.bin(c, Bin::Mul, a2, b2);
+        }
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);

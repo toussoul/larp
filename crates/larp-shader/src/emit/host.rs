@@ -62,6 +62,17 @@ fn err(e: windows::core::Error) -> String {
 }
 
 impl Host {
+    /// Whether the device's adapter is AMD's (vendor 0x1002).
+    pub fn amd(&self) -> bool {
+        // SAFETY: plain DXGI calls on a live device.
+        unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(self.device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+                .is_ok_and(|d| d.VendorId == 0x1002)
+        }
+    }
+
     /// The default adapter, or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
         let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
