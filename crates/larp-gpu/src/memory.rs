@@ -733,7 +733,9 @@ pub(crate) fn ready(
             match c {
                 Some(c) => {
                     let (_, len) = c.span();
-                    let at = c.section.map_or(0, |s| s.0);
+                    // A whole copy from its first byte in its buffer: a
+                    // slot's place in a shared one (`crate::wcslots`), else 0.
+                    let at = c.section.map_or_else(|| c.shadow.offset(c.shadow.span().0), |s| s.0);
                     heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
                 }
                 None => heap.null_raw_uav_at(run.base + 1 + n as u32),
