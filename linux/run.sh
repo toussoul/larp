@@ -214,6 +214,10 @@ case "$GPU_VENDOR" in
     # The glass prepass is left out for AMD's Windows compiler (amdxc64), which
     # RADV is not: keep it.
     export LARP_AMD_GLASS_PREPASS="${LARP_AMD_GLASS_PREPASS:-1}"
+    # The fmulz form of the legacy product (upstream #5565) is off by default: on an
+    # RX 9070 XT sessions with it ran slower. Part of the shader cache's key: another
+    # value translates every shader again.
+    export LARP_SHADER_FMULZ="${LARP_SHADER_FMULZ:-0}"
     # FSR 4 in place of FSR 3.1, when this Proton can (larp_proton_has_fsr4).
     if larp_proton_has_fsr4 "$PROTON_DIR"; then
       export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-1}"
