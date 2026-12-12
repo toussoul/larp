@@ -499,6 +499,14 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 mod copy_runs_tests {
     use super::*;
 
+    /// What [`settle_young`] waits for: the last value of each queue, whatever the order.
+    #[test]
+    fn young_waits_for_the_last_flight_of_each_queue() {
+        assert_eq!(super::young_targets([].into_iter()), [0, 0]);
+        assert_eq!(super::young_targets([(0, 7), (1, 3), (0, 9), (0, 8)].into_iter()), [9, 3]);
+        assert_eq!(super::young_targets([(1, 4)].into_iter()), [0, 4]);
+    }
+
     #[test]
     fn repeated_copy_spans_keep_the_last_input_index() {
         let mut batch = Vec::new();
@@ -4124,6 +4132,12 @@ pub(crate) fn born(kind: usize) {
 /// wait ([`born`]), the submissions now in the air are waited for, so that none of them reads
 /// through the slot a resource in memory it has no mapping of. Once for each making of memory,
 /// whatever the slot shows: a few times a minute while the title streams.
+///
+/// The card itself is waited for, not the landing of those submissions: the thread that lands
+/// them ([`relay_worker`]) comes here too (a landing's drops make the slots of structures anew,
+/// `crate::rt::Remake`), and one that waited for a landing there waited for itself for ever; the
+/// title's watchdog then ended it after some 30 s. Nor does a caller that holds a lock the landing
+/// thread wants keep it from landing what the caller waits for.
 pub(crate) fn settle_young() {
     if !YOUNG.load(Ordering::Acquire) || !late() {
         return;
@@ -4131,10 +4145,16 @@ pub(crate) fn settle_young() {
     if !YOUNG.swap(false, Ordering::AcqRel) {
         return;
     }
-    let last = line().line.iter().filter_map(|item| if let Late::Run(f) = item { Some(f.number) } else { None }).max();
-    let Some(last) = last else { return };
+    let Some(host) = host() else { return };
+    // (Flights the landing thread has in hand are no longer in the line: the card has run them.)
+    let targets = young_targets(
+        line().line.iter().filter_map(|item| if let Late::Run(f) = item { Some((f.queue, f.fence)) } else { None }),
+    );
+    if targets == [0; 2] {
+        return;
+    }
     let began = std::time::Instant::now();
-    relay_wait(WHY_SYNC, |line| !line.line.iter().any(|item| matches!(item, Late::Run(f) if f.number <= last)));
+    host.wait_run(targets);
     let n = YOUNG_STATS[4].fetch_add(1, Ordering::Relaxed) + 1;
     let us = YOUNG_STATS[5].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     if n.is_power_of_two() || n % 256 == 0 {
@@ -4151,6 +4171,16 @@ pub(crate) fn settle_young() {
             "host: waits for the submissions in the air before a slot was written after host memory was made"
         );
     }
+}
+
+/// The last fence value of each host queue among the flights given (queue, value); 0 for a queue
+/// with none.
+fn young_targets(flights: impl Iterator<Item = (usize, u64)>) -> [u64; 2] {
+    let mut last = [0; 2];
+    for (queue, fence) in flights {
+        last[queue] = last[queue].max(fence);
+    }
+    last
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -9907,6 +9937,29 @@ impl Host {
         RELAY_MOVED.notify_one();
         drop(submitted);
         number
+    }
+
+    /// Waits until the card has run each host queue's submissions up to the
+    /// fence value given (0: none). Takes no lock and needs nothing landed:
+    /// any thread may call it, the one that lands flights too.
+    fn wait_run(&self, targets: [u64; 2]) {
+        for (fence, target) in self.fences.iter().zip(targets) {
+            // SAFETY: a plain query of a fence of ours.
+            if target == 0 || unsafe { fence.GetCompletedValue() } >= target {
+                continue;
+            }
+            // SAFETY: a plain event of our own, closed once waited on.
+            let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+                fail(format_args!("no event to wait for the submissions in the air"));
+            };
+            // SAFETY: a fence and an event of ours.
+            match unsafe { fence.SetEventOnCompletion(target, event) } {
+                Ok(()) => wait_card(event, "a slot written after host memory was made"),
+                Err(e) => fail(format_args!("the submissions in the air could not be waited for ({e})")),
+            }
+            // SAFETY: the wait has ended; nothing else has the event.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+        }
     }
 
     /// Waits until the thread that lands flights ([`relay_worker`]) has
