@@ -174,9 +174,9 @@ PRELOAD_DEFAULT="$(( (CPUS * 3) / 4 ))"
 [[ "$PRELOAD_DEFAULT" -lt 4 ]] && PRELOAD_DEFAULT=4
 [[ "$PRELOAD_DEFAULT" -gt 18 ]] && PRELOAD_DEFAULT=18
 
-DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
-[[ "$DSTORAGE_DEFAULT" -lt 4 ]] && DSTORAGE_DEFAULT=4
-[[ "$DSTORAGE_DEFAULT" -gt 16 ]] && DSTORAGE_DEFAULT=16
+# Four, whatever the processor: on a Ryzen 9 3900X the best sessions were with 4
+# in place of 16, whose decompression competes with the title's own threads.
+DSTORAGE_DEFAULT=4
 
 export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="$PROTON_DIR"
